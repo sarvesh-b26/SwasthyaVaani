@@ -77,17 +77,30 @@ export function getSampleExtractedRows(
   const specs =
     preset === "standard" ? STANDARD_SAMPLE_ROWS : SMUDGED_SAMPLE_ROWS;
 
-  return specs.map((spec, index) => ({
-    id: `sample-${preset}-${index + 1}`,
-    testName: spec.testName,
-    value: spec.smudgeValue ? "Needs review" : spec.value,
-    unit: spec.unit,
-    referenceRange: spec.range,
-    needsReview: Boolean(spec.smudgeValue),
-    reviewReason: spec.smudgeValue
-      ? "This value is smudged on the sample report. Please check the report image and enter the number, or leave it as Needs review."
-      : "",
-  }));
+  // Deterministic canvas geometry from generateSampleReportImage (960x1080):
+  // table starts at y=376, each row height=112, inner padding 12px.
+  return specs.map((spec, index) => {
+    const yTop = 376 + index * 112 + 12;
+    const yBottom = 376 + (index + 1) * 112 - 12;
+
+    return {
+      id: `sample-${preset}-${index + 1}`,
+      testName: spec.testName,
+      value: spec.smudgeValue ? "Needs review" : spec.value,
+      unit: spec.unit,
+      referenceRange: spec.range,
+      needsReview: Boolean(spec.smudgeValue),
+      reviewReason: spec.smudgeValue
+        ? "This value is smudged on the sample report. Please check the report image and enter the number, or leave it as Needs review."
+        : "",
+      sourceLocation: {
+        ymin: Math.round((yTop / 1080) * 1000),
+        xmin: Math.round((56 / 960) * 1000),
+        ymax: Math.round((yBottom / 1080) * 1000),
+        xmax: Math.round((904 / 960) * 1000),
+      },
+    };
+  });
 }
 
 export function getSampleFollowUp(preset: SamplePreset): ExtractedFollowUp {
@@ -398,6 +411,7 @@ export function buildSampleExplanation(
           "ಈ ಪರೀಕ್ಷೆಯ ಹೆಸರು ಅಥವಾ ವಿವರಗಳು ಸ್ಪಷ್ಟವಾಗಿಲ್ಲ. ದಯವಿಟ್ಟು ವರದಿಯನ್ನು ಪರಿಶೀಲಿಸಿ.",
         englishSummary:
           "This test line needs review. Please check the printed sample report.",
+        sourceLocation: row.sourceLocation,
       };
     }
 
@@ -415,6 +429,7 @@ export function buildSampleExplanation(
         status: "needs_review",
         kannadaSummary: `${knLabel} ಮೌಲ್ಯ ಅಥವಾ ವರದಿಯಲ್ಲಿರುವ ಸಾಮಾನ್ಯ ಮಿತಿ ಸ್ಪಷ್ಟವಾಗಿಲ್ಲ. ದಯವಿಟ್ಟು ಮುದ್ರಿತ ವರದಿಯನ್ನು ಪರಿಶೀಲಿಸಿ ಅಥವಾ ವೈದ್ಯರಿಗೆ ತೋರಿಸಿ.`,
         englishSummary: `The value or printed range for ${name} could not be checked clearly. Please verify it on the report or ask your doctor.`,
+        sourceLocation: row.sourceLocation,
       };
     }
 
@@ -428,6 +443,7 @@ export function buildSampleExplanation(
         status: "within_range",
         kannadaSummary: `${knLabel} ಫಲಿತಾಂಶ (${valueWithUnit}) ವರದಿಯಲ್ಲಿ ಮುದ್ರಿತವಾಗಿರುವ ಮಿತಿಯೊಳಗೆ (${referenceRange}) ಇದೆ.`,
         englishSummary: `${name} (${valueWithUnit}) is within the printed range (${referenceRange}) on this report.`,
+        sourceLocation: row.sourceLocation,
       };
     }
 
@@ -445,6 +461,7 @@ export function buildSampleExplanation(
       status: "outside_range",
       kannadaSummary: `${knLabel} ಫಲಿತಾಂಶ (${valueWithUnit}) ವರದಿಯಲ್ಲಿ ಮುದ್ರಿತವಾಗಿರುವ ಮಿತಿಗಿಂತ (${referenceRange}) ${directionKn} ಇದೆ. ಇದರ ಅರ್ಥವನ್ನು ತಿಳಿಯಲು ವೈದ್ಯರಿಗೆ ತೋರಿಸಿ.`,
       englishSummary: `${name} (${valueWithUnit}) is ${directionEn} the printed range (${referenceRange}) on this report. Please share this result with your doctor.`,
+      sourceLocation: row.sourceLocation,
     };
   });
 

@@ -3,6 +3,7 @@ import {
   Bell,
   BellOff,
   CalendarClock,
+  CalendarPlus,
   Check,
   Edit3,
   FileText,
@@ -13,6 +14,11 @@ import {
   X,
 } from "lucide-react";
 import type { DisplayLanguage, FollowUpReminder } from "../types";
+import {
+  validateCalendarReminderInput,
+  type CalendarEventPreview,
+} from "../utils/calendarExport";
+import { CalendarExportModal } from "./CalendarExportModal";
 
 interface RemindersViewProps {
   language: DisplayLanguage;
@@ -57,6 +63,8 @@ export function RemindersView({
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [calendarModalReminder, setCalendarModalReminder] =
+    useState<FollowUpReminder | null>(null);
 
   const sortedReminders = [...reminders].sort((a, b) => {
     if (a.status !== b.status) return a.status === "active" ? -1 : 1;
@@ -70,17 +78,18 @@ export function RemindersView({
   const handleAddSubmit = (e: FormEvent) => {
     e.preventDefault();
     setAddError(null);
-    if (!newTitle.trim() || !newDate || !newTime) {
-      setAddError(
-        isKn
-          ? "ದಯವಿಟ್ಟು ಸೂಚನೆ, ದಿನಾಂಕ ಮತ್ತು ಸಮಯವನ್ನು ನಮೂದಿಸಿ."
-          : "Please enter the instruction, date, and time."
-      );
+    const validation = validateCalendarReminderInput({
+      title: newTitle,
+      date: newDate,
+      time: newTime,
+    });
+    if (!validation.ok) {
+      setAddError(isKn ? validation.messageKn : validation.messageEn);
       return;
     }
 
     onCreateReminder({
-      title: newTitle.trim(),
+      title: validation.cleanTitle,
       sourceInstruction: "",
       date: newDate,
       time: newTime,
@@ -96,26 +105,27 @@ export function RemindersView({
     );
   };
 
-  const startEdit = (rem: FollowUpReminder) => {
+  const startEdit = (rem: FollowUpReminder, initialError?: string) => {
     setEditingId(rem.id);
     setEditTitle(rem.title);
     setEditDate(rem.date);
     setEditTime(rem.time);
-    setEditError(null);
+    setEditError(initialError ?? null);
     setConfirmDeleteId(null);
   };
 
   const handleSaveEdit = (id: string) => {
-    if (!editTitle.trim() || !editDate || !editTime) {
-      setEditError(
-        isKn
-          ? "ಸೂಚನೆ, ದಿನಾಂಕ ಮತ್ತು ಸಮಯ ಖಾಲಿ ಇರಬಾರದು."
-          : "Instruction, date, and time are required."
-      );
+    const validation = validateCalendarReminderInput({
+      title: editTitle,
+      date: editDate,
+      time: editTime,
+    });
+    if (!validation.ok) {
+      setEditError(isKn ? validation.messageKn : validation.messageEn);
       return;
     }
     onUpdateReminder(id, {
-      title: editTitle.trim(),
+      title: validation.cleanTitle,
       date: editDate,
       time: editTime,
     });
@@ -123,6 +133,32 @@ export function RemindersView({
     setEditError(null);
     setStatusMessage(
       isKn ? "ಜ್ಞಾಪನೆಯನ್ನು ನವೀಕರಿಸಲಾಗಿದೆ." : "Reminder updated."
+    );
+  };
+
+  const handleOpenCalendarForReminder = (rem: FollowUpReminder) => {
+    const validation = validateCalendarReminderInput({
+      id: rem.id,
+      title: rem.title,
+      sourceInstruction: rem.sourceInstruction,
+      date: rem.date,
+      time: rem.time,
+    });
+
+    if (!validation.ok) {
+      const errMsg = isKn ? validation.messageKn : validation.messageEn;
+      startEdit(rem, errMsg);
+      return;
+    }
+
+    setCalendarModalReminder(rem);
+  };
+
+  const handleCalendarDownloaded = (preview: CalendarEventPreview) => {
+    setStatusMessage(
+      isKn
+        ? `${preview.date} (${preview.startTime}) ಗಾಗಿ ಕ್ಯಾಲೆಂಡರ್ ಫೈಲ್ (${preview.filename}) ಡೌನ್‌ಲೋಡ್ ಪ್ರಾರಂಭವಾಗಿದೆ. ಕ್ಯಾಲೆಂಡರ್‌ಗೆ ಸೇರಿಸಲು ಡೌನ್‌ಲೋಡ್ ಮಾಡಿದ ಫೈಲ್ ತೆರೆಯಿರಿ. ನಿಮ್ಮ ಆ್ಯಪ್-ಒಳಗಿನ ಜ್ಞಾಪನೆಯೂ ಈ ಸಾಧನದಲ್ಲಿ ಉಳಿದಿದೆ.`
+        : `Calendar file (${preview.filename}) download started for ${preview.date} at ${preview.startTime} (${preview.durationMinutes} min, local time). Open the file to add it to your calendar. Your in-app reminder remains saved on this device.`
     );
   };
 
@@ -470,11 +506,27 @@ export function RemindersView({
                       </div>
                     )}
 
-                    <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-100">
+                    <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-slate-100">
+                      <button
+                        type="button"
+                        onClick={() => handleOpenCalendarForReminder(rem)}
+                        className="w-full sm:w-auto min-h-[44px] px-3.5 py-2 rounded-xl bg-teal-50 hover:bg-teal-100/80 border border-[#0B5E58]/25 text-xs font-semibold text-[#0B5E58] inline-flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <CalendarPlus
+                          className="w-4 h-4 shrink-0"
+                          aria-hidden="true"
+                        />
+                        <span>
+                          {isKn
+                            ? "ಕ್ಯಾಲೆಂಡರ್‌ಗೆ ಸೇರಿಸಿ · Add to Calendar"
+                            : "Add to Calendar"}
+                        </span>
+                      </button>
+
                       <button
                         type="button"
                         onClick={() => startEdit(rem)}
-                        className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-[#0F2426] inline-flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-[#0F2426] inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         <Edit3 className="w-3.5 h-3.5" aria-hidden="true" />
                         <span>{isKn ? "ತಿದ್ದಿ · Edit" : "Edit"}</span>
@@ -494,7 +546,7 @@ export function RemindersView({
                                 : "Reminder dismissed."
                           );
                         }}
-                        className="min-h-[38px] px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
+                        className="min-h-[44px] px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 inline-flex items-center gap-1.5 cursor-pointer"
                       >
                         {isDismissed ? (
                           <RotateCcw
@@ -534,14 +586,14 @@ export function RemindersView({
                                   : "Reminder deleted."
                               );
                             }}
-                            className="min-h-[36px] px-3 py-1 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold cursor-pointer"
+                            className="min-h-[40px] px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-xs font-semibold cursor-pointer"
                           >
                             Confirm Delete
                           </button>
                           <button
                             type="button"
                             onClick={() => setConfirmDeleteId(null)}
-                            className="min-h-[36px] px-2.5 py-1 rounded-xl border border-slate-300 bg-white text-xs font-medium text-slate-700 cursor-pointer"
+                            className="min-h-[40px] px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-medium text-slate-700 cursor-pointer"
                           >
                             Cancel
                           </button>
@@ -551,7 +603,7 @@ export function RemindersView({
                           type="button"
                           onClick={() => setConfirmDeleteId(rem.id)}
                           aria-label={`Delete reminder ${rem.title}`}
-                          className="min-h-[38px] px-3 py-1.5 rounded-xl text-rose-700 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1.5 ml-auto cursor-pointer"
+                          className="min-h-[44px] px-3 py-2 rounded-xl text-rose-700 hover:bg-rose-50 text-xs font-semibold inline-flex items-center gap-1.5 ml-auto cursor-pointer"
                         >
                           <Trash2 className="w-3.5 h-3.5" aria-hidden="true" />
                           <span>{isKn ? "ಅಳಿಸಿ · Delete" : "Delete"}</span>
@@ -565,6 +617,19 @@ export function RemindersView({
           })}
         </div>
       )}
+
+      <CalendarExportModal
+        isOpen={Boolean(calendarModalReminder)}
+        language={language}
+        reminder={calendarModalReminder}
+        onClose={() => setCalendarModalReminder(null)}
+        onEditReminder={() => {
+          if (calendarModalReminder) {
+            startEdit(calendarModalReminder);
+          }
+        }}
+        onDownloadSuccess={handleCalendarDownloaded}
+      />
     </section>
   );
 }

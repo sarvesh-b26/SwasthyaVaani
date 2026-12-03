@@ -23,6 +23,13 @@ export interface ExtractedFollowUp {
   unclearReason: string;
 }
 
+export interface DocumentTextLocation {
+  ymin: number; // 0..1000 normalized top
+  xmin: number; // 0..1000 normalized left
+  ymax: number; // 0..1000 normalized bottom
+  xmax: number; // 0..1000 normalized right
+}
+
 export interface ExtractedLabRow {
   id: string;
   testName: string;
@@ -31,6 +38,7 @@ export interface ExtractedLabRow {
   referenceRange: string;
   needsReview: boolean;
   reviewReason: string;
+  sourceLocation?: DocumentTextLocation;
 }
 
 export interface ExplainedLabRow {
@@ -42,6 +50,7 @@ export interface ExplainedLabRow {
   status: ComparisonStatus;
   kannadaSummary: string;
   englishSummary: string;
+  sourceLocation?: DocumentTextLocation;
 }
 
 export interface ExplanationResult {
@@ -78,6 +87,7 @@ export interface ExtractedPrescriptionRow {
   reviewReason: string;
   uncertainFields: PrescriptionFieldKey[];
   confirmed: boolean;
+  sourceLocation?: DocumentTextLocation;
 }
 
 export interface ExplainedPrescriptionRow {
@@ -90,6 +100,7 @@ export interface ExplainedPrescriptionRow {
   status: "confirmed" | "needs_review";
   kannadaSummary: string;
   englishSummary: string;
+  sourceLocation?: DocumentTextLocation;
 }
 
 export interface PrescriptionReminderItem {

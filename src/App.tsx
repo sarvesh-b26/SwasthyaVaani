@@ -111,6 +111,21 @@ function isPrescriptionFieldUncertain(val: string): boolean {
   return t === "needs review" || t === "unreadable" || t === "unclear";
 }
 
+function shouldKeepSourceLocation(prevName: string, nextName: string): boolean {
+  const prevClean = prevName.trim().toLowerCase();
+  const nextClean = nextName.trim().toLowerCase();
+  if (!nextClean) return false;
+  if (!prevClean || prevClean === "needs review" || prevClean === "unreadable") {
+    return true;
+  }
+  if (prevClean === nextClean) return true;
+  const prevTokens = prevClean
+    .split(/[^a-z0-9]+/)
+    .filter((token) => token.length >= 3);
+  if (prevTokens.length === 0) return true;
+  return prevTokens.some((token) => nextClean.includes(token));
+}
+
 function isServiceBusyOrQuotaError(err: unknown): boolean {
   const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
@@ -381,11 +396,18 @@ export default function App() {
           isFieldMissing(updated.testName) ||
           isFieldMissing(updated.value) ||
           isFieldMissing(updated.referenceRange);
-        return {
+        const keepLoc =
+          field !== "testName" ||
+          shouldKeepSourceLocation(row.testName, nextValue);
+        const nextRow: ExtractedLabRow = {
           ...updated,
           needsReview: stillNeedsReview,
           reviewReason: stillNeedsReview ? row.reviewReason : "",
         };
+        if (!keepLoc) {
+          delete nextRow.sourceLocation;
+        }
+        return nextRow;
       })
     );
   };
@@ -427,13 +449,20 @@ export default function App() {
           isPrescriptionFieldUncertain(updated.timing) ||
           isPrescriptionFieldUncertain(updated.frequencyAndDuration) ||
           isPrescriptionFieldUncertain(updated.printedInstructions);
+        const keepLoc =
+          field !== "medicineAndStrength" ||
+          shouldKeepSourceLocation(row.medicineAndStrength, nextValue);
 
-        return {
+        const nextRow: ExtractedPrescriptionRow = {
           ...updated,
           needsReview: stillHasUncertain,
           confirmed: !stillHasUncertain,
           reviewReason: stillHasUncertain ? row.reviewReason : "",
         };
+        if (!keepLoc) {
+          delete nextRow.sourceLocation;
+        }
+        return nextRow;
       })
     );
   };
@@ -895,6 +924,7 @@ export default function App() {
               followUp={followUp}
               printedDocumentDate={printedDocumentDate}
               canSaveOriginalImage={imageDataUrl !== null}
+              documentImageUrl={imageDataUrl || reopenedImageUrl}
               isReopenedHistoryItem={reopenedHistoryItem !== null}
               reopenedTitle={reopenedHistoryItem?.title}
               reopenedUploadedAt={reopenedHistoryItem?.uploadedAt}
@@ -922,6 +952,7 @@ export default function App() {
               followUp={followUp}
               printedDocumentDate={printedDocumentDate}
               canSaveOriginalImage={imageDataUrl !== null}
+              documentImageUrl={imageDataUrl || reopenedImageUrl}
               isReopenedHistoryItem={reopenedHistoryItem !== null}
               reopenedTitle={reopenedHistoryItem?.title}
               reopenedUploadedAt={reopenedHistoryItem?.uploadedAt}

@@ -1,4 +1,5 @@
 import "dotenv/config";
+import crypto from "crypto";
 import express from "express";
 import fs from "fs";
 import path from "path";
@@ -33,6 +34,106 @@ function getTtsAiClient(): GoogleGenAI {
   return getAiClient();
 }
 
+interface DocumentTextLocation {
+  ymin: number;
+  xmin: number;
+  ymax: number;
+  xmax: number;
+}
+
+interface RawLocationInput {
+  reliable?: boolean;
+  ymin?: number;
+  xmin?: number;
+  ymax?: number;
+  xmax?: number;
+}
+
+function sanitizeDocumentLocation(
+  raw: RawLocationInput | undefined | null,
+  requireReliableFlag: boolean
+): DocumentTextLocation | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  if (requireReliableFlag && raw.reliable !== true) return undefined;
+
+  const { ymin, xmin, ymax, xmax } = raw;
+  if (
+    typeof ymin !== "number" ||
+    typeof xmin !== "number" ||
+    typeof ymax !== "number" ||
+    typeof xmax !== "number" ||
+    !Number.isFinite(ymin) ||
+    !Number.isFinite(xmin) ||
+    !Number.isFinite(ymax) ||
+    !Number.isFinite(xmax)
+  ) {
+    return undefined;
+  }
+
+  if (ymin < 0 || xmin < 0 || ymax > 1000 || xmax > 1000) {
+    return undefined;
+  }
+
+  const width = xmax - xmin;
+  const height = ymax - ymin;
+
+  if (width < 80 || width > 960 || height < 18 || height > 320) {
+    return undefined;
+  }
+
+  const areaRatio = (width * height) / 1_000_000;
+  if (areaRatio > 0.3) {
+    return undefined;
+  }
+
+  return {
+    ymin: Math.round(ymin),
+    xmin: Math.round(xmin),
+    ymax: Math.round(ymax),
+    xmax: Math.round(xmax),
+  };
+}
+
+function computeBoxIoU(a: DocumentTextLocation, b: DocumentTextLocation): number {
+  const interYMin = Math.max(a.ymin, b.ymin);
+  const interXMin = Math.max(a.xmin, b.xmin);
+  const interYMax = Math.min(a.ymax, b.ymax);
+  const interXMax = Math.min(a.xmax, b.xmax);
+
+  if (interYMax <= interYMin || interXMax <= interXMin) return 0;
+
+  const interArea = (interYMax - interYMin) * (interXMax - interXMin);
+  const areaA = (a.ymax - a.ymin) * (a.xmax - a.xmin);
+  const areaB = (b.ymax - b.ymin) * (b.xmax - b.xmin);
+  const unionArea = areaA + areaB - interArea;
+  return unionArea > 0 ? interArea / unionArea : 0;
+}
+
+function dedupeOverlappingLocations<
+  T extends { sourceLocation?: DocumentTextLocation },
+>(rows: T[]): T[] {
+  const clearIndices = new Set<number>();
+  for (let i = 0; i < rows.length; i += 1) {
+    const locA = rows[i].sourceLocation;
+    if (!locA) continue;
+    for (let j = i + 1; j < rows.length; j += 1) {
+      const locB = rows[j].sourceLocation;
+      if (!locB) continue;
+      if (computeBoxIoU(locA, locB) > 0.7) {
+        clearIndices.add(i);
+        clearIndices.add(j);
+      }
+    }
+  }
+  if (clearIndices.size === 0) return rows;
+  return rows.map((row, idx) => {
+    if (!clearIndices.has(idx)) return row;
+    const rest = { ...row };
+    delete rest.sourceLocation;
+    return rest;
+  });
+}
+
 interface LabRowInput {
   id: string;
   testName: string;
@@ -41,6 +142,7 @@ interface LabRowInput {
   referenceRange: string;
   needsReview?: boolean;
   reviewReason?: string;
+  sourceLocation?: RawLocationInput;
 }
 
 interface ExtractedRow {
@@ -50,6 +152,7 @@ interface ExtractedRow {
   referenceRange: string;
   needsReview: boolean;
   reviewReason: string;
+  location?: RawLocationInput;
 }
 
 type ComparisonStatus =
@@ -67,6 +170,7 @@ interface ExplainedRow {
   status: ComparisonStatus;
   kannadaSummary: string;
   englishSummary: string;
+  sourceLocation?: DocumentTextLocation;
 }
 
 function isNeedsReviewText(val: string | undefined): boolean {
@@ -348,6 +452,7 @@ function formatGeminiError(error: unknown): { status: number; message: string } 
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: "15mb" }));
+  app.use(express.urlencoded({ extended: false, limit: "64kb" }));
 
   // 1. Extract visible test rows from a lab report image (in memory only)
   app.post("/api/extract", async (req, res) => {
@@ -392,6 +497,7 @@ async function startServer() {
           "Ignore patient names, lab headers, doctor signatures, prescriptions, and medicine lists.",
           "For printedDocumentDate: extract the report date ONLY if an exact calendar date is clearly printed (formatted YYYY-MM-DD), otherwise ''.",
           "For followUp: ONLY if a follow-up visit, repeat test date, or review instruction is visibly written on the report, set hasFollowUp true and copy the exact text into sourceInstruction. Put an ISO date YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate or guess dates from phrases like 'after 2 weeks'), put the raw date text in printedDateRaw, put 24h HH:MM in printedTime ONLY if a clock time is explicitly printed (NEVER invent a default time). If the date, time, or instruction is missing, relative, or smudged, set isUnclear true with a brief unclearReason. If no follow-up instruction appears on the report, set hasFollowUp false and all followUp strings to ''.",
+          "For each row's location: ONLY set reliable: true with normalized 0-to-1000 coordinates [ymin, xmin, ymax, xmax] bounding that printed row (test name and value) when you can locate the row cleanly and reliably on the image. If the image is tilted, blurry, handwritten, cropped, or you are at all uncertain of exact row coordinates, set reliable: false and 0 for all four numbers. NEVER guess coordinates.",
           "If the image is a doctor's prescription, consultation note, bill, or non-lab document with NO lab test table/results, return an empty rows array, set reportReadable to false, and explain briefly in documentNote (without naming diseases, diagnosing, or explaining medicines) that it appears to be a prescription or non-lab document rather than a lab test report with values and reference ranges.",
         ].join(" "),
         responseSchema: {
@@ -444,6 +550,17 @@ async function startServer() {
                   referenceRange: { type: Type.STRING },
                   needsReview: { type: Type.BOOLEAN },
                   reviewReason: { type: Type.STRING },
+                  location: {
+                    type: Type.OBJECT,
+                    properties: {
+                      reliable: { type: Type.BOOLEAN },
+                      ymin: { type: Type.NUMBER },
+                      xmin: { type: Type.NUMBER },
+                      ymax: { type: Type.NUMBER },
+                      xmax: { type: Type.NUMBER },
+                    },
+                    required: ["reliable", "ymin", "xmin", "ymax", "xmax"],
+                  },
                 },
                 required: [
                   "testName",
@@ -452,6 +569,7 @@ async function startServer() {
                   "referenceRange",
                   "needsReview",
                   "reviewReason",
+                  "location",
                 ],
               },
             },
@@ -474,7 +592,7 @@ async function startServer() {
         rows?: ExtractedRow[];
       };
 
-      const rows = (parsed.rows ?? []).map((row, index) => {
+      const rawRows = (parsed.rows ?? []).map((row, index) => {
         const valueMissing = isNeedsReviewText(row.value);
         const rangeMissing = isNeedsReviewText(row.referenceRange);
         const nameMissing = isNeedsReviewText(row.testName);
@@ -495,6 +613,8 @@ async function startServer() {
           }
         }
 
+        const sanitizedLocation = sanitizeDocumentLocation(row.location, true);
+
         return {
           id: `row-${index + 1}-${Date.now()}`,
           testName: nameMissing ? "Needs review" : row.testName.trim(),
@@ -505,9 +625,11 @@ async function startServer() {
             : row.referenceRange.trim(),
           needsReview: flagged,
           reviewReason: reason,
+          ...(sanitizedLocation ? { sourceLocation: sanitizedLocation } : {}),
         };
       });
 
+      const rows = dedupeOverlappingLocations(rawRows);
       const cleanDocDate = (parsed.printedDocumentDate ?? "").trim();
 
       res.json({
@@ -543,10 +665,15 @@ async function startServer() {
         value: (r.value ?? "").trim() || "Needs review",
         unit: (r.unit ?? "").trim(),
         referenceRange: (r.referenceRange ?? "").trim() || "Needs review",
+        sourceLocation: sanitizeDocumentLocation(r.sourceLocation, false),
       }));
 
+      const rowsForPrompt = sanitizedRows.map(
+        ({ sourceLocation: _loc, ...rest }) => rest
+      );
+
       const response = await generateTextWithFallback(ai, {
-        contents: JSON.stringify({ tests: sanitizedRows }),
+        contents: JSON.stringify({ tests: rowsForPrompt }),
         systemInstruction: [
           "You are SwasthyaVaani, a gentle, clear patient communication helper for Kannada-speaking patients.",
           "STRICT SAFETY RULES:",
@@ -646,10 +773,17 @@ async function startServer() {
             "Please review this result with your doctor.";
 
         return {
-          ...inputRow,
+          id: inputRow.id,
+          testName: inputRow.testName,
+          value: inputRow.value,
+          unit: inputRow.unit,
+          referenceRange: inputRow.referenceRange,
           status,
           kannadaSummary,
           englishSummary,
+          ...(inputRow.sourceLocation
+            ? { sourceLocation: inputRow.sourceLocation }
+            : {}),
         };
       });
 
@@ -720,6 +854,7 @@ async function startServer() {
           "- Ignore patient names, addresses, phone numbers, and diagnosis text.",
           "- For printedDocumentDate: extract the prescription date ONLY if clearly printed as YYYY-MM-DD, else ''.",
           "- For followUp: ONLY if a follow-up appointment, review date, or return instruction is visibly written on the prescription, set hasFollowUp true and copy the exact text into sourceInstruction. Put YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate dates from 'after 5 days'), put raw date text in printedDateRaw, and put 24h HH:MM in printedTime ONLY if explicitly printed (NEVER invent a time). Set isUnclear true with unclearReason if date, time, or text is missing, relative, or smudged. If no follow-up instruction appears, set hasFollowUp false and all strings ''.",
+          "- For each row's location: ONLY set reliable: true with normalized 0-to-1000 coordinates [ymin, xmin, ymax, xmax] bounding that printed medicine line when you can locate it cleanly and reliably on the image. If handwriting is messy, tilted, overlapping, blurry, or you are uncertain of exact row coordinates, set reliable: false and 0 for all four numbers. NEVER guess coordinates.",
           "- If the image is a lab test report with reference ranges (and no medicines) or is unreadable, return rows: [], documentReadable: false, and explain briefly in documentNote (suggesting Lab Report mode if it looks like a lab report).",
         ].join(" "),
         responseSchema: {
@@ -765,6 +900,17 @@ async function startServer() {
                   },
                   needsReview: { type: Type.BOOLEAN },
                   reviewReason: { type: Type.STRING },
+                  location: {
+                    type: Type.OBJECT,
+                    properties: {
+                      reliable: { type: Type.BOOLEAN },
+                      ymin: { type: Type.NUMBER },
+                      xmin: { type: Type.NUMBER },
+                      ymax: { type: Type.NUMBER },
+                      xmax: { type: Type.NUMBER },
+                    },
+                    required: ["reliable", "ymin", "xmin", "ymax", "xmax"],
+                  },
                 },
                 required: [
                   "medicineAndStrength",
@@ -775,6 +921,7 @@ async function startServer() {
                   "uncertainFields",
                   "needsReview",
                   "reviewReason",
+                  "location",
                 ],
               },
             },
@@ -803,6 +950,7 @@ async function startServer() {
           uncertainFields?: string[];
           needsReview?: boolean;
           reviewReason?: string;
+          location?: RawLocationInput;
         }>;
       };
 
@@ -814,7 +962,7 @@ async function startServer() {
         "printedInstructions",
       ]);
 
-      const rows = (parsed.rows ?? []).map((row, index) => {
+      const rawRows = (parsed.rows ?? []).map((row, index) => {
         const rawMed = (row.medicineAndStrength ?? "").trim();
         const rawDose = (row.doseOrPattern ?? "").trim();
         const rawTiming = (row.timing ?? "").trim();
@@ -851,6 +999,7 @@ async function startServer() {
 
         const uncertainFields = Array.from(uncertainSet);
         const flagged = Boolean(row.needsReview || uncertainFields.length > 0);
+        const sanitizedLocation = sanitizeDocumentLocation(row.location, true);
 
         return {
           id: `rx-${index + 1}-${Date.now()}`,
@@ -882,9 +1031,11 @@ async function startServer() {
               ? "Some text or shorthand was unclear. Please verify against your printed prescription before confirming this schedule."
               : ""),
           confirmed: !flagged,
+          ...(sanitizedLocation ? { sourceLocation: sanitizedLocation } : {}),
         };
       });
 
+      const rows = dedupeOverlappingLocations(rawRows);
       const cleanRxDate = (parsed.printedDocumentDate ?? "").trim();
 
       res.json({
@@ -913,6 +1064,7 @@ async function startServer() {
           printedInstructions?: string;
           needsReview?: boolean;
           confirmed?: boolean;
+          sourceLocation?: RawLocationInput;
         }>;
       };
 
@@ -947,10 +1099,13 @@ async function startServer() {
           frequencyAndDuration: freq,
           printedInstructions: instr,
           isConfirmed: !hasReviewField,
+          sourceLocation: sanitizeDocumentLocation(r.sourceLocation, false),
         };
       });
 
-      const confirmedOnly = normalizedRows.filter((r) => r.isConfirmed);
+      const confirmedOnly = normalizedRows
+        .filter((r) => r.isConfirmed)
+        .map(({ sourceLocation: _loc, ...rest }) => rest);
       const ai = getAiClient();
 
       let aiRowsMap = new Map<
@@ -1064,6 +1219,7 @@ async function startServer() {
             status: "needs_review" as const,
             kannadaSummary: `${row.medicineAndStrength} ವಿವರಗಳಲ್ಲಿ ಪರಿಶೀಲನೆ ಬಾಕಿ ಇದೆ (Needs review). ಮುದ್ರಿತ ಚೀಟಿಯನ್ನು ನೋಡಿ ದೃಢಪಡಿಸುವವರೆಗೆ ಇದಕ್ಕೆ ಜ್ಞಾಪನೆ (reminder) ತಯಾರಿಸಲಾಗಿಲ್ಲ.`,
             englishSummary: `One or more fields for ${row.medicineAndStrength} are marked Needs review. No reminder was created until you confirm the printed instructions.`,
+            ...(row.sourceLocation ? { sourceLocation: row.sourceLocation } : {}),
           };
         }
 
@@ -1093,6 +1249,7 @@ async function startServer() {
           englishSummary:
             aiRow?.englishSummary ||
             `${row.medicineAndStrength} — Dose: ${row.doseOrPattern}. Follow as printed on the prescription.`,
+          ...(row.sourceLocation ? { sourceLocation: row.sourceLocation } : {}),
         };
       });
 
@@ -1184,6 +1341,241 @@ async function startServer() {
       const formatted = formatGeminiError(error);
       res.status(formatted.status).json({ error: formatted.message });
     }
+  });
+
+  interface EphemeralIcsEntry {
+    icsPayload: string;
+    filename: string;
+    expiresAt: number;
+  }
+
+  const ephemeralIcsStore = new Map<string, EphemeralIcsEntry>();
+
+  const pruneExpiredIcsEntries = () => {
+    const now = Date.now();
+    for (const [token, entry] of ephemeralIcsStore.entries()) {
+      if (entry.expiresAt <= now) {
+        ephemeralIcsStore.delete(token);
+      }
+    }
+    if (ephemeralIcsStore.size > 200) {
+      const oldestKey = ephemeralIcsStore.keys().next().value;
+      if (oldestKey) ephemeralIcsStore.delete(oldestKey);
+    }
+  };
+
+  const buildValidatedIcsPayload = (rawBody: unknown):
+    | { ok: true; icsPayload: string; filename: string }
+    | { ok: false; error: string } => {
+    const body = (rawBody ?? {}) as {
+      title?: string;
+      date?: string;
+      time?: string;
+      durationMinutes?: string | number;
+      description?: string;
+      uid?: string;
+    };
+
+    const title =
+      typeof body.title === "string" ? body.title.trim().slice(0, 240) : "";
+    const date = typeof body.date === "string" ? body.date.trim() : "";
+    const time = typeof body.time === "string" ? body.time.trim() : "";
+
+    if (!title) {
+      return { ok: false, error: "Reminder title is required." };
+    }
+
+    const dateMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
+    const timeMatch = /^(\d{2}):(\d{2})(?::\d{2})?$/.exec(time);
+    if (!dateMatch || !timeMatch) {
+      return {
+        ok: false,
+        error: "Valid reminder date and time are required.",
+      };
+    }
+
+    const year = Number(dateMatch[1]);
+    const month = Number(dateMatch[2]);
+    const day = Number(dateMatch[3]);
+    const hour = Number(timeMatch[1]);
+    const minute = Number(timeMatch[2]);
+
+    const dateCheck = new Date(Date.UTC(year, month - 1, day));
+    if (
+      month < 1 ||
+      month > 12 ||
+      day < 1 ||
+      day > 31 ||
+      dateCheck.getUTCFullYear() !== year ||
+      dateCheck.getUTCMonth() !== month - 1 ||
+      dateCheck.getUTCDate() !== day ||
+      hour < 0 ||
+      hour > 23 ||
+      minute < 0 ||
+      minute > 59
+    ) {
+      return { ok: false, error: "Invalid calendar date or time." };
+    }
+
+    const parsedDuration = Number(body.durationMinutes);
+    const durationMinutes =
+      Number.isFinite(parsedDuration) &&
+      parsedDuration >= 5 &&
+      parsedDuration <= 480
+        ? Math.round(parsedDuration)
+        : 30;
+
+    const pad2 = (n: number) => String(n).padStart(2, "0");
+    const startWallUtc = Date.UTC(year, month - 1, day, hour, minute, 0);
+    const endWallUtc = new Date(startWallUtc + durationMinutes * 60_000);
+    const dtStartLocal = `${year}${pad2(month)}${pad2(day)}T${pad2(
+      hour
+    )}${pad2(minute)}00`;
+    const dtEndLocal = `${endWallUtc.getUTCFullYear()}${pad2(
+      endWallUtc.getUTCMonth() + 1
+    )}${pad2(endWallUtc.getUTCDate())}T${pad2(endWallUtc.getUTCHours())}${pad2(
+      endWallUtc.getUTCMinutes()
+    )}00`;
+
+    const now = new Date();
+    const dtStamp = `${now.getUTCFullYear()}${pad2(
+      now.getUTCMonth() + 1
+    )}${pad2(now.getUTCDate())}T${pad2(now.getUTCHours())}${pad2(
+      now.getUTCMinutes()
+    )}${pad2(now.getUTCSeconds())}Z`;
+
+    const rawDesc =
+      typeof body.description === "string" && body.description.trim()
+        ? body.description.trim().slice(0, 600)
+        : `Follow-up reminder: ${title}`;
+
+    const safeUid =
+      typeof body.uid === "string" &&
+      /^[a-zA-Z0-9._@-]{4,120}$/.test(body.uid.trim())
+        ? body.uid.trim()
+        : `swasthyavaani-followup-${date}-${pad2(hour)}${pad2(
+            minute
+          )}@swasthyavaani.local`;
+
+    const escapeIcs = (value: string) =>
+      value
+        .replace(/\\/g, "\\\\")
+        .replace(/\r\n|\r|\n/g, "\\n")
+        .replace(/;/g, "\\;")
+        .replace(/,/g, "\\,");
+
+    const foldIcs = (line: string) => {
+      if (Buffer.byteLength(line, "utf8") <= 75) return line;
+      const chunks: string[] = [];
+      let current = "";
+      let currentBytes = 0;
+      let maxBytes = 75;
+      for (const ch of line) {
+        const chBytes = Buffer.byteLength(ch, "utf8");
+        if (currentBytes + chBytes > maxBytes && current.length > 0) {
+          chunks.push(current);
+          current = ch;
+          currentBytes = chBytes;
+          maxBytes = 74;
+        } else {
+          current += ch;
+          currentBytes += chBytes;
+        }
+      }
+      if (current.length > 0) chunks.push(current);
+      return chunks.join("\r\n ");
+    };
+
+    const icsLines = [
+      "BEGIN:VCALENDAR",
+      "VERSION:2.0",
+      "PRODID:-//SwasthyaVaani//Follow-Up Reminder//EN",
+      "CALSCALE:GREGORIAN",
+      "METHOD:PUBLISH",
+      "BEGIN:VEVENT",
+      `UID:${escapeIcs(safeUid)}`,
+      `DTSTAMP:${dtStamp}`,
+      `DTSTART:${dtStartLocal}`,
+      `DTEND:${dtEndLocal}`,
+      `SUMMARY:${escapeIcs(title)}`,
+      `DESCRIPTION:${escapeIcs(rawDesc)}`,
+      "STATUS:CONFIRMED",
+      "TRANSP:OPAQUE",
+      "END:VEVENT",
+      "END:VCALENDAR",
+    ];
+
+    return {
+      ok: true,
+      icsPayload: `${icsLines.map(foldIcs).join("\r\n")}\r\n`,
+      filename: `swasthyavaani-followup-${date}.ics`,
+    };
+  };
+
+  app.post("/api/calendar/prepare", (req, res) => {
+    pruneExpiredIcsEntries();
+    const built = buildValidatedIcsPayload(req.body);
+    if (!built.ok) {
+      res.status(400).json({ error: built.error });
+      return;
+    }
+
+    const token = crypto.randomUUID();
+    ephemeralIcsStore.set(token, {
+      icsPayload: built.icsPayload,
+      filename: built.filename,
+      expiresAt: Date.now() + 2 * 60 * 1000,
+    });
+
+    res.setHeader("Cache-Control", "no-store");
+    res.json({
+      downloadUrl: `/api/calendar/ics/${token}`,
+      filename: built.filename,
+    });
+  });
+
+  app.get("/api/calendar/ics/:token", (req, res) => {
+    pruneExpiredIcsEntries();
+    const token = (req.params.token ?? "").trim();
+    if (!/^[a-zA-Z0-9-]{8,64}$/.test(token)) {
+      res.status(400).type("text/plain").send("Invalid download token.");
+      return;
+    }
+
+    const entry = ephemeralIcsStore.get(token);
+    if (!entry || entry.expiresAt <= Date.now()) {
+      res
+        .status(404)
+        .type("text/plain")
+        .send("Download link expired. Please return to SwasthyaVaani and select Add to Calendar again.");
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/calendar; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${entry.filename}"`
+    );
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.status(200).send(entry.icsPayload);
+  });
+
+  app.post("/api/calendar/ics", (req, res) => {
+    const built = buildValidatedIcsPayload(req.body);
+    if (!built.ok) {
+      res.status(400).type("text/plain").send(built.error);
+      return;
+    }
+
+    res.setHeader("Content-Type", "text/calendar; charset=utf-8");
+    res.setHeader(
+      "Content-Disposition",
+      `attachment; filename="${built.filename}"`
+    );
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.status(200).send(built.icsPayload);
   });
 
   app.all("/api/*", (_req, res) => {

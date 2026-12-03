@@ -1,8 +1,9 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AlertTriangle,
   BellPlus,
   CalendarClock,
+  CalendarPlus,
   CheckCircle2,
 } from "lucide-react";
 import type {
@@ -10,6 +11,12 @@ import type {
   DocumentType,
   ExtractedFollowUp,
 } from "../types";
+import {
+  validateCalendarReminderInput,
+  type CalendarEventPreview,
+  type CalendarReminderInput,
+} from "../utils/calendarExport";
+import { CalendarExportModal } from "./CalendarExportModal";
 
 interface FollowUpReminderCardProps {
   language: DisplayLanguage;
@@ -44,6 +51,14 @@ export function FollowUpReminderCard({
   const [time, setTime] = useState(followUp?.printedTime ?? "");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
+  const [savedReminder, setSavedReminder] =
+    useState<CalendarReminderInput | null>(null);
+  const [showCalendarModal, setShowCalendarModal] = useState(false);
+  const [calendarDownloadNotice, setCalendarDownloadNotice] = useState<
+    string | null
+  >(null);
+
+  const dateInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const sourceText =
@@ -55,6 +70,9 @@ export function FollowUpReminderCard({
     setTime(followUp?.printedTime ?? "");
     setValidationError(null);
     setSavedNotice(null);
+    setSavedReminder(null);
+    setShowCalendarModal(false);
+    setCalendarDownloadNotice(null);
   }, [followUp]);
 
   const isDateOrInstructionUnclear = Boolean(
@@ -62,51 +80,71 @@ export function FollowUpReminderCard({
       (followUp?.isUnclear || !followUp?.printedDate || !followUp?.printedTime)
   );
 
+  const clearSavedFeedbackOnEdit = () => {
+    setSavedNotice(null);
+    setSavedReminder(null);
+    setCalendarDownloadNotice(null);
+  };
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     setValidationError(null);
     setSavedNotice(null);
+    setSavedReminder(null);
+    setCalendarDownloadNotice(null);
 
-    const cleanTitle = title.trim();
-    if (!cleanTitle) {
-      setValidationError(
-        isKn
-          ? "ದಯವಿಟ್ಟು ಜ್ಞಾಪನೆ ಸೂಚನೆಯನ್ನು ನಮೂದಿಸಿ."
-          : "Please enter a reminder note or follow-up instruction."
-      );
+    const validation = validateCalendarReminderInput({
+      title,
+      date,
+      time,
+    });
+    if (!validation.ok) {
+      setValidationError(isKn ? validation.messageKn : validation.messageEn);
       return;
     }
-    if (!date) {
-      setValidationError(
-        isKn
-          ? "ದಯವಿಟ್ಟು ಜ್ಞಾಪನೆಯ ದಿನಾಂಕವನ್ನು ಆಯ್ಕೆಮಾಡಿ."
-          : "Please select or enter the follow-up date before saving."
-      );
-      return;
-    }
-    if (!time) {
-      setValidationError(
-        isKn
-          ? "ದಯವಿಟ್ಟು ಜ್ಞಾಪನೆಯ ಸಮಯವನ್ನು ನಮೂದಿಸಿ."
-          : "Please enter the reminder time before saving."
-      );
-      return;
-    }
+
+    const cleanSource = hasSource
+      ? followUp?.sourceInstruction.trim() ?? ""
+      : "";
 
     onSaveReminder({
-      title: cleanTitle,
-      sourceInstruction: hasSource
-        ? followUp?.sourceInstruction.trim() ?? ""
-        : "",
+      title: validation.cleanTitle,
+      sourceInstruction: cleanSource,
       date,
       time,
       sourceDocumentType: documentType,
+    });
+
+    setSavedReminder({
+      title: validation.cleanTitle,
+      sourceInstruction: cleanSource,
+      date,
+      time,
     });
 
     setSavedNotice(
       isKn
         ? `${date} (${time}) ದಿನಾಂಕಕ್ಕೆ ಜ್ಞಾಪನೆಯನ್ನು ಈ ಸಾಧನದಲ್ಲಿ ಉಳಿಸಲಾಗಿದೆ.`
         : `Follow-up reminder saved on this device for ${date} at ${time}.`
+    );
+  };
+
+  const handleOpenCalendarReview = () => {
+    if (!savedReminder) return;
+    const validation = validateCalendarReminderInput(savedReminder);
+    if (!validation.ok) {
+      setValidationError(isKn ? validation.messageKn : validation.messageEn);
+      return;
+    }
+    setCalendarDownloadNotice(null);
+    setShowCalendarModal(true);
+  };
+
+  const handleCalendarDownloaded = (preview: CalendarEventPreview) => {
+    setCalendarDownloadNotice(
+      isKn
+        ? `${preview.date} (${preview.startTime}) ಗಾಗಿ ಕ್ಯಾಲೆಂಡರ್ ಫೈಲ್ (${preview.filename}) ಡೌನ್‌ಲೋಡ್ ಪ್ರಾರಂಭವಾಗಿದೆ. ಕ್ಯಾಲೆಂಡರ್‌ಗೆ ಸೇರಿಸಲು ಡೌನ್‌ಲೋಡ್ ಮಾಡಿದ ಫೈಲ್ ತೆರೆಯಿರಿ. ನಿಮ್ಮ ಆ್ಯಪ್-ಒಳಗಿನ ಜ್ಞಾಪನೆಯೂ ಈ ಸಾಧನದಲ್ಲಿ ಉಳಿದಿದೆ.`
+        : `Calendar file (${preview.filename}) download started for ${preview.date} at ${preview.startTime} (${preview.durationMinutes} min, local time). Open the file to add it to your calendar. Your in-app reminder remains saved on this device.`
     );
   };
 
@@ -198,7 +236,7 @@ export function FollowUpReminderCard({
             value={title}
             onChange={(e) => {
               setTitle(e.target.value);
-              setSavedNotice(null);
+              clearSavedFeedbackOnEdit();
             }}
             placeholder={
               isKn
@@ -218,12 +256,13 @@ export function FollowUpReminderCard({
               {isKn ? "ದಿನಾಂಕ (Date)" : "Confirm or enter date"}
             </label>
             <input
+              ref={dateInputRef}
               id="followup-date-input"
               type="date"
               value={date}
               onChange={(e) => {
                 setDate(e.target.value);
-                setSavedNotice(null);
+                clearSavedFeedbackOnEdit();
               }}
               className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-sm font-mono-tabular text-[#0F2426] focus:outline-2 focus:outline-[#0B5E58]"
             />
@@ -242,7 +281,7 @@ export function FollowUpReminderCard({
               value={time}
               onChange={(e) => {
                 setTime(e.target.value);
-                setSavedNotice(null);
+                clearSavedFeedbackOnEdit();
               }}
               className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-sm font-mono-tabular text-[#0F2426] focus:outline-2 focus:outline-[#0B5E58]"
             />
@@ -261,22 +300,59 @@ export function FollowUpReminderCard({
         {savedNotice && (
           <div
             role="status"
-            className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs flex flex-wrap items-center justify-between gap-2"
+            className="p-3.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-950 text-xs space-y-3"
           >
-            <span className="inline-flex items-center gap-1.5 font-medium">
-              <CheckCircle2
-                className="w-4 h-4 text-emerald-700 shrink-0"
-                aria-hidden="true"
-              />
-              <span>{savedNotice}</span>
-            </span>
-            <button
-              type="button"
-              onClick={onOpenReminders}
-              className="font-semibold underline text-[#0B5E58] hover:text-[#084A45] cursor-pointer"
-            >
-              {isKn ? "ಜ್ಞಾಪನೆಗಳನ್ನು ನೋಡಿ" : "View Reminders"}
-            </button>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="inline-flex items-center gap-1.5 font-medium">
+                <CheckCircle2
+                  className="w-4 h-4 text-emerald-700 shrink-0"
+                  aria-hidden="true"
+                />
+                <span>{savedNotice}</span>
+              </span>
+              <button
+                type="button"
+                onClick={onOpenReminders}
+                className="font-semibold underline text-[#0B5E58] hover:text-[#084A45] cursor-pointer"
+              >
+                {isKn ? "ಜ್ಞಾಪನೆಗಳನ್ನು ನೋಡಿ" : "View Reminders"}
+              </button>
+            </div>
+
+            {savedReminder && (
+              <div className="pt-2 border-t border-emerald-200/80 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <span className="text-[11px] text-emerald-900/90 leading-snug">
+                  {isKn
+                    ? "ನಿಮ್ಮ ಫೋನ್ ಅಥವಾ ಕಂಪ್ಯೂಟರ್ ಕ್ಯಾಲೆಂಡರ್‌ಗೆ ಈ ಜ್ಞಾಪನೆಯನ್ನು ಸೇರಿಸಬೇಕೆ?"
+                    : "Want this on your phone or computer calendar?"}
+                </span>
+                <button
+                  type="button"
+                  onClick={handleOpenCalendarReview}
+                  className="w-full sm:w-auto min-h-[44px] px-4 py-2 rounded-xl bg-white hover:bg-teal-50 border border-[#0B5E58]/30 text-[#0B5E58] text-xs font-semibold inline-flex items-center justify-center gap-2 cursor-pointer transition-colors shrink-0"
+                >
+                  <CalendarPlus className="w-4 h-4" aria-hidden="true" />
+                  <span>
+                    {isKn
+                      ? "ಕ್ಯಾಲೆಂಡರ್‌ಗೆ ಸೇರಿಸಿ · Add to Calendar"
+                      : "Add to Calendar"}
+                  </span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        {calendarDownloadNotice && (
+          <div
+            role="status"
+            className="p-3 rounded-xl bg-teal-50 border border-teal-200 text-teal-950 text-xs flex items-start gap-2 leading-relaxed"
+          >
+            <CheckCircle2
+              className="w-4 h-4 text-[#0B5E58] shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <span>{calendarDownloadNotice}</span>
           </div>
         )}
 
@@ -292,6 +368,17 @@ export function FollowUpReminderCard({
           </span>
         </button>
       </form>
+
+      <CalendarExportModal
+        isOpen={showCalendarModal}
+        language={language}
+        reminder={savedReminder}
+        onClose={() => setShowCalendarModal(false)}
+        onEditReminder={() => {
+          dateInputRef.current?.focus();
+        }}
+        onDownloadSuccess={handleCalendarDownloaded}
+      />
     </div>
   );
 }

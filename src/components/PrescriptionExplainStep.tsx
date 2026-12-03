@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import {
   AlertTriangle,
   ArrowLeft,
@@ -9,15 +9,20 @@ import {
   Play,
   RotateCcw,
   ShieldCheck,
+  Square,
   Volume2,
 } from "lucide-react";
+import {
+  type ReadAlongSegment,
+  useReadAlongAudio,
+} from "../hooks/useReadAlongAudio";
 import type {
   DisplayLanguage,
   DocumentType,
   ExtractedFollowUp,
   PrescriptionExplanationResult,
 } from "../types";
-import { postJson } from "../utils/apiClient";
+import { DocumentHighlightViewer } from "./DocumentHighlightViewer";
 import { FollowUpReminderCard } from "./FollowUpReminderCard";
 import { SaveHistoryCard } from "./SaveHistoryCard";
 
@@ -29,6 +34,7 @@ interface PrescriptionExplainStepProps {
   followUp: ExtractedFollowUp | null;
   printedDocumentDate?: string;
   canSaveOriginalImage: boolean;
+  documentImageUrl?: string | null;
   isReopenedHistoryItem: boolean;
   reopenedTitle?: string;
   reopenedUploadedAt?: string;
@@ -61,6 +67,7 @@ export function PrescriptionExplainStep({
   followUp,
   printedDocumentDate,
   canSaveOriginalImage,
+  documentImageUrl,
   isReopenedHistoryItem,
   reopenedTitle,
   reopenedUploadedAt,
@@ -74,166 +81,91 @@ export function PrescriptionExplainStep({
   onBackToReview,
   onStartOver,
 }: PrescriptionExplainStepProps) {
-  const [audioState, setAudioState] = useState<
-    "idle" | "loading" | "playing" | "paused"
-  >("idle");
-  const [hasPlayed, setHasPlayed] = useState(false);
-  const [activeAudioLang, setActiveAudioLang] = useState<"kn" | "en">("kn");
-  const [audioError, setAudioError] = useState<string | null>(null);
-  const [cachedAudio, setCachedAudio] = useState<{
-    kn?: string;
-    en?: string;
-  }>({});
-
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const activeUrlRef = useRef<string | null>(null);
-
-  const stopAudio = () => {
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.currentTime = 0;
-    }
-    if (typeof window !== "undefined" && "speechSynthesis" in window) {
-      window.speechSynthesis.cancel();
-    }
-    setAudioState("idle");
-  };
-
-  useEffect(() => {
-    stopAudio();
-  }, [language]);
-
-  useEffect(() => {
-    return () => {
-      if (audioRef.current) {
-        audioRef.current.pause();
-      }
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        window.speechSynthesis.cancel();
-      }
-      if (activeUrlRef.current) {
-        URL.revokeObjectURL(activeUrlRef.current);
-      }
-    };
-  }, []);
-
-  const startFreshPlayback = async (targetLang: "kn" | "en") => {
-    setAudioError(null);
-    stopAudio();
-    setActiveAudioLang(targetLang);
-
-    try {
-      let base64Audio = cachedAudio[targetLang];
-
-      if (!base64Audio) {
-        setAudioState("loading");
-        const speechText =
-          targetLang === "kn"
-            ? explanation.overallKannadaSpeech
-            : explanation.overallEnglishSummary;
-
-        const data = await postJson<{ audioBase64?: string }>("/api/tts", {
-          text: speechText,
-          language: targetLang,
-        });
-
-        if (!data.audioBase64) {
-          throw new Error("Could not generate voice playback.");
-        }
-
-        base64Audio = data.audioBase64;
-        setCachedAudio((prev) => ({ ...prev, [targetLang]: base64Audio }));
-      }
-
-      if (activeUrlRef.current) {
-        URL.revokeObjectURL(activeUrlRef.current);
-      }
-
-      const binary = atob(base64Audio);
-      const bytes = new Uint8Array(binary.length);
-      for (let i = 0; i < binary.length; i += 1) {
-        bytes[i] = binary.charCodeAt(i);
-      }
-      const blob = new Blob([bytes], { type: "audio/wav" });
-      const url = URL.createObjectURL(blob);
-      activeUrlRef.current = url;
-
-      const audio = new Audio(url);
-      audioRef.current = audio;
-
-      audio.onended = () => setAudioState("idle");
-      audio.onerror = () => {
-        setAudioState("idle");
-        setAudioError("Audio playback failed in this browser.");
-      };
-
-      await audio.play();
-      setHasPlayed(true);
-      setAudioState("playing");
-    } catch (err) {
-      if (
-        typeof window !== "undefined" &&
-        "speechSynthesis" in window &&
-        typeof SpeechSynthesisUtterance !== "undefined"
-      ) {
-        const speechText =
-          targetLang === "kn"
-            ? explanation.overallKannadaSpeech
-            : explanation.overallEnglishSummary;
-        const voices = window.speechSynthesis.getVoices();
-        const langPrefix = targetLang === "kn" ? "kn" : "en";
-        const matchingVoice = voices.find((v) =>
-          v.lang.toLowerCase().startsWith(langPrefix)
-        );
-        if (matchingVoice || targetLang === "en") {
-          window.speechSynthesis.cancel();
-          const utterance = new SpeechSynthesisUtterance(speechText);
-          utterance.lang = targetLang === "kn" ? "kn-IN" : "en-IN";
-          if (matchingVoice) {
-            utterance.voice = matchingVoice;
-          }
-          utterance.onend = () => setAudioState("idle");
-          utterance.onerror = () => setAudioState("idle");
-          window.speechSynthesis.speak(utterance);
-          setHasPlayed(true);
-          setAudioState("playing");
-          return;
-        }
-      }
-      setAudioState("idle");
-      setAudioError(
-        err instanceof Error ? err.message : "Could not play audio."
-      );
-    }
-  };
-
-  const handlePrimaryPlayToggle = async (targetLang: "kn" | "en") => {
-    setAudioError(null);
-
-    if (
-      activeAudioLang === targetLang &&
-      audioState === "playing" &&
-      audioRef.current
-    ) {
-      audioRef.current.pause();
-      setAudioState("paused");
-      return;
-    }
-
-    if (
-      activeAudioLang === targetLang &&
-      audioState === "paused" &&
-      audioRef.current
-    ) {
-      await audioRef.current.play();
-      setAudioState("playing");
-      return;
-    }
-
-    await startFreshPlayback(targetLang);
-  };
-
   const isKn = language === "kn";
+  const cardRefs = useRef<Record<string, HTMLElement | null>>({});
+
+  const segments: ReadAlongSegment[] = useMemo(() => {
+    const itemSegments: ReadAlongSegment[] = explanation.rows.map((row) => ({
+      id: row.id,
+      itemId: row.id,
+      label: `${row.medicineAndStrength} · ${row.doseOrPattern}`,
+      knText: row.kannadaSummary,
+      enText: row.englishSummary,
+    }));
+
+    if (itemSegments.length > 0) {
+      itemSegments.push({
+        id: "__closing__",
+        itemId: null,
+        label: isKn ? "ವೈದ್ಯರ ಸಲಹೆ · Safety Note" : "Doctor & Pharmacist Note",
+        knText:
+          "ಯಾವುದೇ ಸಂದೇಹವಿದ್ದರೆ ದಯವಿಟ್ಟು ನಿಮ್ಮ ವೈದ್ಯರು ಅಥವಾ ಔಷಧ ವಿಕ್ರೇತರನ್ನು ಕೇಳಿ.",
+        enText:
+          "Please ask your doctor or pharmacist if any printed instruction is unclear.",
+      });
+    }
+
+    return itemSegments;
+  }, [explanation.rows, isKn]);
+
+  const {
+    audioState,
+    activeAudioLang,
+    activeSegment,
+    activeItemId,
+    lastSpokenItemId,
+    playbackMode,
+    hasPlayed,
+    audioError,
+    itemSegmentsCount,
+    activeItemPosition,
+    playSingleItem,
+    pause,
+    resume,
+    togglePlayPause,
+    replay,
+    stop,
+  } = useReadAlongAudio({
+    segments,
+    displayLanguage: language,
+  });
+
+  // Gently keep the actively spoken medicine card visible during full playback
+  useEffect(() => {
+    if (!activeItemId || playbackMode !== "full") return;
+    const el = cardRefs.current[activeItemId];
+    if (!el) return;
+    const prefersReducedMotion =
+      typeof window !== "undefined" &&
+      window.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    el.scrollIntoView({
+      behavior: prefersReducedMotion ? "auto" : "smooth",
+      block: "nearest",
+    });
+  }, [activeItemId, playbackMode]);
+
+  const activeRow = useMemo(
+    () => explanation.rows.find((r) => r.id === activeItemId) ?? null,
+    [explanation.rows, activeItemId]
+  );
+
+  const handleItemTap = (rowId: string) => {
+    if (activeItemId === rowId && audioState === "playing") {
+      pause();
+      return;
+    }
+    if (activeItemId === rowId && audioState === "paused") {
+      void resume();
+      return;
+    }
+    void playSingleItem(rowId);
+  };
+
+  const showSecondaryControls =
+    hasPlayed ||
+    audioState === "playing" ||
+    audioState === "paused" ||
+    audioState === "loading";
 
   return (
     <section className="max-w-6xl mx-auto px-4 sm:px-6 py-6 sm:py-9">
@@ -255,7 +187,7 @@ export function PrescriptionExplainStep({
         <button
           type="button"
           onClick={() => {
-            stopAudio();
+            stop();
             onStartOver();
           }}
           className="self-start sm:self-auto min-h-[42px] px-4 py-2 rounded-xl bg-white/85 border border-teal-950/12 hover:bg-white text-sm font-medium text-[#0F2426] inline-flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors"
@@ -297,9 +229,9 @@ export function PrescriptionExplainStep({
         </div>
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Audio Playback, Summary & Confirmed Reminders */}
-        <div className="lg:col-span-5 space-y-5">
+      <div className="grid grid-cols-1 lg:grid-cols-12 lg:grid-rows-[auto_1fr] gap-6 items-start">
+        {/* Group A: Audio Playback & Original Image Viewer (top on mobile, top-left on desktop) */}
+        <div className="lg:col-span-5 lg:col-start-1 lg:row-start-1 space-y-5">
           {/* Prominent Liquid-Glass Voice Playback Card */}
           <div className="glass-surface rounded-3xl p-5 sm:p-6 space-y-4">
             <div className="flex items-start gap-3.5">
@@ -312,18 +244,18 @@ export function PrescriptionExplainStep({
                 </h2>
                 <p className="text-sm text-slate-600 mt-0.5 leading-relaxed">
                   {isKn
-                    ? "ದೃಢಪಡಿಸಿದ ಔಷಧಿ ಸೂಚನೆಗಳನ್ನು ಸರಳ ಕನ್ನಡ ಧ್ವನಿಯಲ್ಲಿ ಕೇಳಿ."
-                    : "Hear the confirmed prescription instructions in simple Kannada."}
+                    ? "ಪ್ರತಿ ಔಷಧಿಯನ್ನು ಹೈಲೈಟ್ ಮಾಡುತ್ತಾ ಸರಳ ಕನ್ನಡದಲ್ಲಿ ಕೇಳಿ. ಅಥವಾ ಯಾವುದೇ ಕಾರ್ಡ್ ಒತ್ತಿ."
+                    : "Listen as each medicine highlights in sync, or tap any medicine card."}
                 </p>
               </div>
             </div>
 
-            <div className="flex flex-col sm:flex-row gap-2.5">
+            <div className="flex flex-wrap gap-2.5">
               <button
                 type="button"
-                onClick={() => handlePrimaryPlayToggle("kn")}
-                disabled={audioState === "loading"}
-                className="flex-1 min-h-[52px] px-5 py-3 rounded-xl bg-[#0B5E58] hover:bg-[#084A45] disabled:opacity-60 text-white text-sm sm:text-base font-semibold shadow-[0_6px_18px_-4px_rgba(11,94,88,0.45)] inline-flex items-center justify-center gap-2 transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B5E58]"
+                onClick={() => void togglePlayPause("kn")}
+                disabled={audioState === "loading" && activeAudioLang === "kn"}
+                className="flex-1 min-w-[200px] min-h-[50px] px-4 py-3 rounded-xl bg-[#0B5E58] hover:bg-[#084A45] disabled:opacity-65 text-white text-sm sm:text-base font-semibold shadow-[0_6px_18px_-4px_rgba(11,94,88,0.45)] inline-flex items-center justify-center gap-2 transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[#0B5E58]"
               >
                 {audioState === "loading" && activeAudioLang === "kn" ? (
                   <>
@@ -351,38 +283,87 @@ export function PrescriptionExplainStep({
                 )}
               </button>
 
-              {(hasPlayed ||
-                audioState === "playing" ||
-                audioState === "paused") && (
-                <button
-                  type="button"
-                  onClick={() => startFreshPlayback("kn")}
-                  disabled={audioState === "loading"}
-                  className="min-h-[52px] px-4 py-3 rounded-xl bg-white/90 border border-teal-950/15 hover:bg-white text-sm font-semibold text-[#0F2426] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
-                >
-                  <RotateCcw className="w-4 h-4" aria-hidden="true" />
-                  <span>Replay</span>
-                </button>
+              {showSecondaryControls && (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void replay(activeAudioLang)}
+                    disabled={audioState === "loading"}
+                    className="min-h-[50px] px-3.5 py-2.5 rounded-xl bg-white/90 border border-teal-950/15 hover:bg-white disabled:opacity-60 text-sm font-semibold text-[#0F2426] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                    aria-label={isKn ? "ಮತ್ತೆ ಕೇಳಿ · Replay" : "Replay"}
+                  >
+                    <RotateCcw className="w-4 h-4" aria-hidden="true" />
+                    <span>Replay</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={stop}
+                    className="min-h-[50px] px-3.5 py-2.5 rounded-xl bg-white/90 border border-teal-950/15 hover:bg-rose-50 hover:border-rose-200 hover:text-rose-900 text-sm font-semibold text-[#0F2426] inline-flex items-center justify-center gap-1.5 whitespace-nowrap cursor-pointer transition-colors"
+                    aria-label={isKn ? "ಸಂಪೂರ್ಣ ನಿಲ್ಲಿಸಿ · Stop" : "Stop audio"}
+                  >
+                    <Square className="w-4 h-4" aria-hidden="true" />
+                    <span>Stop</span>
+                  </button>
+                </div>
               )}
             </div>
 
             {!isKn && (
               <button
                 type="button"
-                onClick={() => handlePrimaryPlayToggle("en")}
-                disabled={audioState === "loading"}
+                onClick={() => void togglePlayPause("en")}
+                disabled={audioState === "loading" && activeAudioLang === "en"}
                 className="w-full min-h-[44px] px-4 py-2.5 rounded-xl border border-teal-950/15 bg-white/90 hover:bg-white text-sm font-medium text-[#0F2426] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
               >
                 <Volume2 className="w-4 h-4 text-[#0B5E58]" aria-hidden="true" />
                 <span>
-                  {audioState === "playing" && activeAudioLang === "en"
-                    ? "Pause English Summary"
-                    : audioState === "paused" && activeAudioLang === "en"
-                      ? "Resume English Summary"
-                      : "Play English Summary Aloud"}
+                  {audioState === "loading" && activeAudioLang === "en"
+                    ? "Preparing English Audio..."
+                    : audioState === "playing" && activeAudioLang === "en"
+                      ? "Pause English Read-Along"
+                      : audioState === "paused" && activeAudioLang === "en"
+                        ? "Resume English Read-Along"
+                        : "Play English Read-Along"}
                 </span>
               </button>
             )}
+
+            {/* Live Read-Along Status Strip */}
+            {(audioState === "playing" ||
+              audioState === "paused" ||
+              audioState === "loading") &&
+              activeSegment && (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  className="rounded-xl bg-white/90 border border-[#0B5E58]/20 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <span className="font-semibold text-[#0B5E58]">
+                      {audioState === "paused"
+                        ? isKn
+                          ? "ವಿರಾಮಗೊಳಿಸಲಾಗಿದೆ"
+                          : "Paused"
+                        : audioState === "loading"
+                          ? isKn
+                            ? "ಸಿದ್ಧವಾಗುತ್ತಿದೆ"
+                            : "Loading"
+                          : isKn
+                            ? "ಈಗ ಓದುತ್ತಿರುವುದು"
+                            : "Now reading"}
+                    </span>
+                    <span className="text-slate-700 ml-1.5 truncate">
+                      {activeSegment.label}
+                    </span>
+                  </div>
+                  {activeItemPosition !== null && (
+                    <span className="font-mono-tabular text-[11px] font-semibold text-slate-600 shrink-0">
+                      {activeItemPosition} / {itemSegmentsCount}
+                    </span>
+                  )}
+                </div>
+              )}
 
             {audioError && (
               <p
@@ -394,6 +375,250 @@ export function PrescriptionExplainStep({
             )}
           </div>
 
+          {/* Original Prescription Image Beside Explanation (highlights ONLY when location is reliable) */}
+          {documentImageUrl && (
+            <DocumentHighlightViewer
+              imageUrl={documentImageUrl}
+              documentType="prescription"
+              language={language}
+              activeItemLabel={
+                activeRow
+                  ? `${activeRow.medicineAndStrength} (${activeRow.doseOrPattern})`
+                  : null
+              }
+              activeLocation={activeRow?.sourceLocation}
+              isItemActive={Boolean(
+                activeRow &&
+                  (audioState === "playing" ||
+                    audioState === "paused" ||
+                    audioState === "loading")
+              )}
+              audioState={audioState}
+            />
+          )}
+        </div>
+
+        {/* Group B: Medicine-by-Medicine Confirmed Instructions with Read-Along Highlight */}
+        <div className="lg:col-span-7 lg:col-start-6 lg:row-start-1 lg:row-span-2 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+            <div>
+              <h2 className="text-base font-semibold text-[#0F2426]">
+                {isKn
+                  ? "ಪ್ರತಿ ಔಷಧಿಯ ಮುದ್ರಿತ ವಿವರ"
+                  : "Printed Instructions by Medicine"}
+              </h2>
+              <p className="text-xs text-slate-600 mt-0.5">
+                {isKn
+                  ? "ಯಾವುದೇ ಔಷಧಿಯನ್ನು ಕೇಳಲು ಮತ್ತು ಹೈಲೈಟ್ ಮಾಡಲು ಕಾರ್ಡ್ ಒತ್ತಿ."
+                  : "Tap any medicine card to hear it read aloud and highlighted."}
+              </p>
+            </div>
+            <span className="text-xs font-medium text-slate-600">
+              {explanation.rows.length}{" "}
+              {explanation.rows.length === 1 ? "medicine" : "medicines"}
+            </span>
+          </div>
+
+          {explanation.rows.map((row) => {
+            const isConfirmed = row.status === "confirmed";
+            const isActive = activeItemId === row.id;
+            const isPausedHere = isActive && audioState === "paused";
+            const isPlayingHere = isActive && audioState === "playing";
+            const isLoadingHere = isActive && audioState === "loading";
+            const isLastRead =
+              !activeItemId &&
+              audioState === "idle" &&
+              lastSpokenItemId === row.id;
+
+            return (
+              <article
+                key={row.id}
+                ref={(el) => {
+                  cardRefs.current[row.id] = el;
+                }}
+                onClick={() => handleItemTap(row.id)}
+                className={`medical-surface rounded-2xl p-5 space-y-4 cursor-pointer transition-all ${
+                  isActive
+                    ? "ring-2 ring-[#0B5E58] bg-teal-50/45 shadow-[0_12px_28px_-10px_rgba(11,94,88,0.28)]"
+                    : isLastRead
+                      ? "ring-1 ring-[#0B5E58]/40 bg-teal-50/20"
+                      : isConfirmed
+                        ? "hover:border-[#0B5E58]/30"
+                        : "border-amber-300 hover:border-amber-400"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    {(isActive || isLastRead) && (
+                      <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-[#0B5E58]">
+                        <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>
+                          {isLoadingHere
+                            ? isKn
+                              ? "ಧ್ವನಿ ಸಿದ್ಧವಾಗುತ್ತಿದೆ..."
+                              : "Preparing audio..."
+                            : isPausedHere
+                              ? isKn
+                                ? "ವಿರಾಮಗೊಳಿಸಲಾಗಿದೆ"
+                                : "Paused"
+                              : isPlayingHere
+                                ? isKn
+                                  ? "ಈಗ ಓದುತ್ತಿದೆ"
+                                  : "Now speaking"
+                                : isKn
+                                  ? "ಕೊನೆಯದಾಗಿ ಓದಿದ್ದು"
+                                  : "Last read"}
+                        </span>
+                      </div>
+                    )}
+                    <h3
+                      className={`text-base sm:text-lg font-semibold ${
+                        isActive ? "text-[#084A45]" : "text-[#0F2426]"
+                      }`}
+                    >
+                      {row.medicineAndStrength}
+                    </h3>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    <div
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold whitespace-nowrap ${
+                        isConfirmed
+                          ? "text-emerald-900 bg-emerald-50 border-emerald-200"
+                          : "text-amber-950 bg-amber-50 border-amber-300"
+                      }`}
+                    >
+                      {isConfirmed ? (
+                        <CheckCircle2
+                          className="w-3.5 h-3.5"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <AlertTriangle
+                          className="w-3.5 h-3.5"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span>
+                        {isConfirmed
+                          ? isKn
+                            ? "ದೃಢಪಡಿಸಲಾಗಿದೆ"
+                            : "Confirmed"
+                          : isKn
+                            ? "ಪರಿಶೀಲನೆ ಅಗತ್ಯವಿದೆ"
+                            : "Needs review"}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        handleItemTap(row.id);
+                      }}
+                      aria-pressed={isActive}
+                      aria-label={
+                        isPlayingHere
+                          ? `Pause ${row.medicineAndStrength}`
+                          : isPausedHere
+                            ? `Resume ${row.medicineAndStrength}`
+                            : `Listen to ${row.medicineAndStrength}`
+                      }
+                      className={`min-h-[38px] px-3 py-1.5 rounded-xl border text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors ${
+                        isActive
+                          ? "bg-[#0B5E58] border-[#0B5E58] text-white"
+                          : "bg-white border-teal-950/15 hover:bg-teal-50/70 text-[#0B5E58]"
+                      }`}
+                    >
+                      {isLoadingHere ? (
+                        <Loader2
+                          className="w-3.5 h-3.5 animate-spin"
+                          aria-hidden="true"
+                        />
+                      ) : isPlayingHere ? (
+                        <Pause className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : isPausedHere ? (
+                        <Play className="w-3.5 h-3.5" aria-hidden="true" />
+                      ) : (
+                        <Volume2 className="w-3.5 h-3.5" aria-hidden="true" />
+                      )}
+                      <span>
+                        {isPlayingHere
+                          ? isKn
+                            ? "ನಿಲ್ಲಿಸಿ"
+                            : "Pause"
+                          : isPausedHere
+                            ? isKn
+                              ? "ಮುಂದುವರಿಸಿ"
+                              : "Resume"
+                            : isKn
+                              ? "ಕೇಳಿ"
+                              : "Listen"}
+                      </span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Structured Prescription Metadata Strip */}
+                <div
+                  className={`grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl border ${
+                    isActive
+                      ? "bg-white border-[#0B5E58]/25"
+                      : "bg-[#F5F9F8] border-teal-950/8"
+                  }`}
+                >
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {isKn ? "ಮುದ್ರಿತ ಪ್ರಮಾಣ · Dose" : "Printed Dose"}
+                    </p>
+                    <p
+                      className={`mt-0.5 text-sm sm:text-base font-mono-tabular font-semibold ${
+                        isActive ? "text-[#0B5E58]" : "text-[#0F2426]"
+                      }`}
+                    >
+                      {row.doseOrPattern}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {isKn ? "ಸಮಯ · Food Timing" : "Timing"}
+                    </p>
+                    <p className="mt-0.5 text-sm font-medium text-slate-800">
+                      {row.timing || (isKn ? "ಉಲ್ಲೇಖಿಸಿಲ್ಲ" : "Not stated")}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-[11px] font-medium text-slate-500">
+                      {isKn ? "ಅವಧಿ · Duration" : "Frequency & Duration"}
+                    </p>
+                    <p className="mt-0.5 text-sm font-medium text-slate-800">
+                      {row.frequencyAndDuration ||
+                        (isKn ? "ಉಲ್ಲೇಖಿಸಿಲ್ಲ" : "Not stated")}
+                    </p>
+                  </div>
+                </div>
+
+                {row.printedInstructions && (
+                  <p className="text-xs text-slate-600">
+                    {isKn ? "ಮುದ್ರಿತ ಸೂಚನೆ:" : "Printed note:"}{" "}
+                    <span className="text-slate-800 font-medium">
+                      {row.printedInstructions}
+                    </span>
+                  </p>
+                )}
+
+                <p className="text-sm sm:text-base text-slate-700 leading-[1.65]">
+                  {isKn ? row.kannadaSummary : row.englishSummary}
+                </p>
+              </article>
+            );
+          })}
+        </div>
+
+        {/* Group C: Summary, Schedule, Follow-Up, Save History & Safety Note */}
+        <div className="lg:col-span-5 lg:col-start-1 lg:row-start-2 space-y-5">
           {/* Overall Summary Card */}
           <div className="medical-surface rounded-2xl p-5 space-y-2.5">
             <h3 className="text-xs font-semibold text-teal-900/70">
@@ -431,26 +656,42 @@ export function PrescriptionExplainStep({
 
             {explanation.reminders.length > 0 ? (
               <ul className="divide-y divide-slate-100">
-                {explanation.reminders.map((rem) => (
-                  <li key={rem.id} className="py-3 first:pt-0 last:pb-0 space-y-1">
-                    <div className="flex items-baseline justify-between gap-2">
-                      <span className="text-sm font-semibold text-[#0F2426]">
-                        {rem.medicineAndStrength}
-                      </span>
-                      <span className="font-mono-tabular text-xs font-semibold text-[#0B5E58] shrink-0">
-                        {rem.doseOrPattern}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-700 leading-relaxed">
-                      {isKn ? rem.scheduleLabelKn : rem.scheduleLabelEn}
-                    </p>
-                    {rem.frequencyAndDuration && (
-                      <p className="text-xs text-slate-500">
-                        {rem.frequencyAndDuration}
+                {explanation.reminders.map((rem) => {
+                  const isScheduleActive = activeItemId === rem.rowId;
+                  return (
+                    <li
+                      key={rem.id}
+                      className={`py-3 first:pt-2 last:pb-2 px-2.5 -mx-2.5 rounded-xl space-y-1 transition-colors ${
+                        isScheduleActive
+                          ? "bg-teal-50/90 ring-1 ring-[#0B5E58]/35"
+                          : ""
+                      }`}
+                    >
+                      <div className="flex items-baseline justify-between gap-2">
+                        <span
+                          className={`text-sm font-semibold ${
+                            isScheduleActive
+                              ? "text-[#084A45]"
+                              : "text-[#0F2426]"
+                          }`}
+                        >
+                          {rem.medicineAndStrength}
+                        </span>
+                        <span className="font-mono-tabular text-xs font-semibold text-[#0B5E58] shrink-0">
+                          {rem.doseOrPattern}
+                        </span>
+                      </div>
+                      <p className="text-xs text-slate-700 leading-relaxed">
+                        {isKn ? rem.scheduleLabelKn : rem.scheduleLabelEn}
                       </p>
-                    )}
-                  </li>
-                ))}
+                      {rem.frequencyAndDuration && (
+                        <p className="text-xs text-slate-500">
+                          {rem.frequencyAndDuration}
+                        </p>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             ) : (
               <p className="text-sm text-slate-600">
@@ -477,7 +718,7 @@ export function PrescriptionExplainStep({
                   <button
                     type="button"
                     onClick={() => {
-                      stopAudio();
+                      stop();
                       onBackToReview();
                     }}
                     className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100/60 font-semibold text-amber-950 cursor-pointer"
@@ -547,7 +788,7 @@ export function PrescriptionExplainStep({
               <button
                 type="button"
                 onClick={() => {
-                  stopAudio();
+                  stop();
                   onOpenPrivacy();
                 }}
                 className="font-semibold text-[#0B5E58] hover:underline cursor-pointer"
@@ -562,7 +803,7 @@ export function PrescriptionExplainStep({
               <button
                 type="button"
                 onClick={() => {
-                  stopAudio();
+                  stop();
                   onBackToReview();
                 }}
                 className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-teal-950/15 bg-white/90 hover:bg-white text-sm font-medium text-[#0F2426] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
@@ -574,7 +815,7 @@ export function PrescriptionExplainStep({
             <button
               type="button"
               onClick={() => {
-                stopAudio();
+                stop();
                 onStartOver();
               }}
               className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-teal-950/15 bg-white/90 hover:bg-white text-sm font-medium text-[#0F2426] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
@@ -583,109 +824,6 @@ export function PrescriptionExplainStep({
               <span>Check Another</span>
             </button>
           </div>
-        </div>
-
-        {/* Right Column: Medicine-by-Medicine Confirmed Instructions */}
-        <div className="lg:col-span-7 space-y-4">
-          <div className="flex items-center justify-between px-1">
-            <h2 className="text-base font-semibold text-[#0F2426]">
-              {isKn
-                ? "ಪ್ರತಿ ಔಷಧಿಯ ಮುದ್ರಿತ ವಿವರ"
-                : "Printed Instructions by Medicine"}
-            </h2>
-            <span className="text-xs font-medium text-slate-600">
-              {explanation.rows.length}{" "}
-              {explanation.rows.length === 1 ? "medicine" : "medicines"}
-            </span>
-          </div>
-
-          {explanation.rows.map((row) => {
-            const isConfirmed = row.status === "confirmed";
-            return (
-              <article
-                key={row.id}
-                className={`medical-surface rounded-2xl p-5 space-y-4 ${
-                  isConfirmed ? "" : "border-amber-300"
-                }`}
-              >
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <h3 className="text-base sm:text-lg font-semibold text-[#0F2426]">
-                    {row.medicineAndStrength}
-                  </h3>
-
-                  <div
-                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border text-xs font-semibold whitespace-nowrap shrink-0 ${
-                      isConfirmed
-                        ? "text-emerald-900 bg-emerald-50 border-emerald-200"
-                        : "text-amber-950 bg-amber-50 border-amber-300"
-                    }`}
-                  >
-                    {isConfirmed ? (
-                      <CheckCircle2 className="w-3.5 h-3.5" aria-hidden="true" />
-                    ) : (
-                      <AlertTriangle
-                        className="w-3.5 h-3.5"
-                        aria-hidden="true"
-                      />
-                    )}
-                    <span>
-                      {isConfirmed
-                        ? isKn
-                          ? "ದೃಢಪಡಿಸಲಾಗಿದೆ"
-                          : "Confirmed"
-                        : isKn
-                          ? "ಪರಿಶೀಲನೆ ಅಗತ್ಯವಿದೆ"
-                          : "Needs review"}
-                    </span>
-                  </div>
-                </div>
-
-                {/* Structured Prescription Metadata Strip */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 p-3.5 rounded-xl bg-[#F5F9F8] border border-teal-950/8">
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">
-                      {isKn ? "ಮುದ್ರಿತ ಪ್ರಮಾಣ · Dose" : "Printed Dose"}
-                    </p>
-                    <p className="mt-0.5 text-sm sm:text-base font-mono-tabular font-semibold text-[#0F2426]">
-                      {row.doseOrPattern}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">
-                      {isKn ? "ಸಮಯ · Food Timing" : "Timing"}
-                    </p>
-                    <p className="mt-0.5 text-sm font-medium text-slate-800">
-                      {row.timing || (isKn ? "ಉಲ್ಲೇಖಿಸಿಲ್ಲ" : "Not stated")}
-                    </p>
-                  </div>
-
-                  <div>
-                    <p className="text-[11px] font-medium text-slate-500">
-                      {isKn ? "ಅವಧಿ · Duration" : "Frequency & Duration"}
-                    </p>
-                    <p className="mt-0.5 text-sm font-medium text-slate-800">
-                      {row.frequencyAndDuration ||
-                        (isKn ? "ಉಲ್ಲೇಖಿಸಿಲ್ಲ" : "Not stated")}
-                    </p>
-                  </div>
-                </div>
-
-                {row.printedInstructions && (
-                  <p className="text-xs text-slate-600">
-                    {isKn ? "ಮುದ್ರಿತ ಸೂಚನೆ:" : "Printed note:"}{" "}
-                    <span className="text-slate-800 font-medium">
-                      {row.printedInstructions}
-                    </span>
-                  </p>
-                )}
-
-                <p className="text-sm sm:text-base text-slate-700 leading-[1.65]">
-                  {isKn ? row.kannadaSummary : row.englishSummary}
-                </p>
-              </article>
-            );
-          })}
         </div>
       </div>
     </section>

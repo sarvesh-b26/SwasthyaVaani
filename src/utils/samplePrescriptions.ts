@@ -78,6 +78,8 @@ export function getSamplePrescriptionRows(
       ? STANDARD_PRESCRIPTION_SPECS
       : UNCLEAR_PRESCRIPTION_SPECS;
 
+  // Deterministic canvas geometry from generateSamplePrescriptionImage (1040x1120):
+  // table starts at y=386, each row height=165, inner padding 16px.
   return specs.map((spec, index) => {
     const isUnclear = preset === "unclear" && index === 1;
     const originalSnapshot = {
@@ -94,6 +96,9 @@ export function getSamplePrescriptionRows(
       ? ["doseOrPattern", "timing"]
       : [];
 
+    const yTop = 386 + index * 165 + 16;
+    const yBottom = 386 + (index + 1) * 165 - 16;
+
     return {
       id: `rx-sample-${preset}-${index + 1}`,
       medicineAndStrength: spec.medicineAndStrength,
@@ -108,6 +113,12 @@ export function getSamplePrescriptionRows(
         : "",
       uncertainFields,
       confirmed: !isUnclear,
+      sourceLocation: {
+        ymin: Math.round((yTop / 1120) * 1000),
+        xmin: Math.round((56 / 1040) * 1000),
+        ymax: Math.round((yBottom / 1120) * 1000),
+        xmax: Math.round((984 / 1040) * 1000),
+      },
     };
   });
 }
@@ -420,6 +431,7 @@ export function buildSamplePrescriptionExplanation(
         status: "needs_review",
         kannadaSummary: `${med} ವಿವರಗಳಲ್ಲಿ ಕೆಲವು ಅಂಶಗಳು ಸ್ಪಷ್ಟವಾಗಿಲ್ಲ (Needs review). ದಯವಿಟ್ಟು ಮುದ್ರಿತ ಚೀಟಿಯನ್ನು ನೋಡಿ ದೃಢಪಡಿಸುವವರೆಗೆ ಇದಕ್ಕೆ ಜ್ಞಾಪನೆ (reminder) ಸೇರಿಸಲಾಗಿಲ್ಲ.`,
         englishSummary: `One or more fields for ${med} are marked Needs review. No reminder was created until you confirm the printed instructions.`,
+        ...(row.sourceLocation ? { sourceLocation: row.sourceLocation } : {}),
       };
     }
 
@@ -453,6 +465,7 @@ export function buildSamplePrescriptionExplanation(
       status: "confirmed",
       kannadaSummary: `${med} — ಮುದ್ರಿತ ಪ್ರಮಾಣ: ${dose}.${timingNoteKn}${freqNoteKn}${instrNoteKn} ಚೀಟಿಯಲ್ಲಿ ಬರೆದಿರುವಂತೆ ತೆಗೆದುಕೊಳ್ಳಿ.`,
       englishSummary: `${med} — Printed dose: ${dose}.${timingNoteEn}${freqNoteEn}${instrNoteEn} Follow only as printed on the prescription.`,
+      ...(row.sourceLocation ? { sourceLocation: row.sourceLocation } : {}),
     };
   });
 
