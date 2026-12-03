@@ -5,7 +5,7 @@ import fs from "fs";
 import path from "path";
 import { fileURLToPath } from "url";
 import { createServer as createViteServer } from "vite";
-import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
+import { GoogleGenAI, Type } from "@google/genai";
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -265,31 +265,79 @@ function normalizeFollowUp(raw?: RawFollowUpInput) {
   };
 }
 
-async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
-  let lastError: unknown;
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
-    try {
-      return await fn();
-    } catch (error) {
-      lastError = error;
-      const msg = error instanceof Error ? error.message : String(error);
-      const isTransient =
-        msg.includes("503") ||
-        msg.includes("UNAVAILABLE") ||
-        msg.includes("ECONNRESET") ||
-        msg.includes("ETIMEDOUT");
-      if (!isTransient || attempt === maxAttempts) {
-        throw error;
-      }
-      await new Promise((resolve) => setTimeout(resolve, 600 * attempt));
-    }
-  }
-  throw lastError;
+const FREE_VISION_MODELS: Array<{ model: string; timeoutMs: number }> = [
+  { model: "gemini-3.5-flash-lite", timeoutMs: 22000 },
+  { model: "gemma-4-26b-a4b-it", timeoutMs: 22000 },
+  { model: "gemini-flash-lite-latest", timeoutMs: 26000 },
+  { model: "gemma-4-31b-it", timeoutMs: 28000 },
+  { model: "gemini-3.8-flash", timeoutMs: 18000 },
+  { model: "gemini-3.7-flash", timeoutMs: 18000 },
+  { model: "gemini-3.1-flash-lite", timeoutMs: 18000 },
+  { model: "gemini-3.6-flash", timeoutMs: 18000 },
+  { model: "gemini-3.5-flash", timeoutMs: 18000 },
+  { model: "gemini-4-hydrogen", timeoutMs: 18000 },
+];
+
+const FREE_TTS_MODELS: Array<{
+  model: string;
+  supportsSpeechMetadata: boolean;
+}> = [
+  { model: "gemini-3.8-flash-tts", supportsSpeechMetadata: true },
+  { model: "gemini-3.1-flash-tts-preview", supportsSpeechMetadata: false },
+  { model: "gemini-3.8-flash-lite-tts", supportsSpeechMetadata: true },
+];
+
+const modelCooldownUntil = new Map<string, number>();
+
+function isModelAvailable(model: string, now = Date.now()): boolean {
+  return (modelCooldownUntil.get(model) ?? 0) <= now;
 }
 
-let skipHydrogenUntil = 0;
+function isDailyQuotaError(msg: string): boolean {
+  return (
+    (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) &&
+    (msg.includes("per day") ||
+      msg.includes("free_tier_requests") ||
+      msg.includes("exceeded your current quota"))
+  );
+}
 
-function withTimeout<T>(promise: Promise<T>, ms = 40000): Promise<T> {
+function isModelUnsupportedError(msg: string): boolean {
+  return (
+    msg.includes("404") ||
+    msg.includes("NOT_FOUND") ||
+    msg.includes("no longer available") ||
+    msg.includes("not supported for this model") ||
+    msg.includes("not found for API version")
+  );
+}
+
+function recordModelFailure(model: string, msg: string): boolean {
+  const now = Date.now();
+  if (isDailyQuotaError(msg)) {
+    modelCooldownUntil.set(model, now + parseRetryDelayMs(msg));
+    return true;
+  }
+  if (isModelUnsupportedError(msg)) {
+    modelCooldownUntil.set(model, now + 6 * 60 * 60 * 1000);
+    return true;
+  }
+  const isTransient =
+    msg.includes("503") ||
+    msg.includes("UNAVAILABLE") ||
+    msg.includes("429") ||
+    msg.includes("RESOURCE_EXHAUSTED") ||
+    msg.includes("ECONNRESET") ||
+    msg.includes("ETIMEDOUT");
+  if (isTransient) {
+    // Brief cooldown so subsequent requests immediately try healthier free models first
+    modelCooldownUntil.set(model, now + 25 * 1000);
+    return true;
+  }
+  return false;
+}
+
+function withTimeout<T>(promise: Promise<T>, ms = 18000): Promise<T> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => {
       reject(new Error("503 UNAVAILABLE: Upstream model timed out."));
@@ -318,41 +366,75 @@ function parseRetryDelayMs(msg: string): number {
   return 60 * 60 * 1000;
 }
 
-async function generateTextWithFallback(
+function parseModelJson<T>(rawText: string | undefined): T {
+  const cleaned = (rawText ?? "")
+    .trim()
+    .replace(/^```(?:json)?\s*/i, "")
+    .replace(/\s*```$/i, "")
+    .trim();
+  if (!cleaned) {
+    throw new Error("503 UNAVAILABLE: Empty model JSON response.");
+  }
+  try {
+    return JSON.parse(cleaned) as T;
+  } catch {
+    const firstBrace = cleaned.indexOf("{");
+    const lastBrace = cleaned.lastIndexOf("}");
+    if (firstBrace !== -1 && lastBrace > firstBrace) {
+      try {
+        return JSON.parse(cleaned.slice(firstBrace, lastBrace + 1)) as T;
+      } catch {
+        // Fall through to retryable error
+      }
+    }
+    throw new Error("503 UNAVAILABLE: Malformed model JSON response.");
+  }
+}
+
+async function generateJsonWithFallback<T>(
   ai: GoogleGenAI,
   params: {
     contents: unknown;
     systemInstruction: string;
     responseSchema: unknown;
+    totalBudgetMs?: number;
   }
-) {
-  const attempts: Array<{ model: string; withThinking: boolean }> =
-    Date.now() < skipHydrogenUntil
-      ? [
-          { model: "gemini-3.1-flash-lite", withThinking: false },
-          { model: "gemini-3.1-flash-lite", withThinking: false },
-        ]
-      : [
-          { model: "gemini-3.1-flash-lite", withThinking: false },
-          { model: "gemini-4-hydrogen", withThinking: true },
-        ];
+): Promise<T> {
+  const startedAt = Date.now();
+  const totalBudgetMs = params.totalBudgetMs ?? 24000;
+
+  const now = Date.now();
+  const ready = FREE_VISION_MODELS.filter((m) => isModelAvailable(m.model, now));
+  const shortCooldown = FREE_VISION_MODELS.filter((m) => {
+    const until = modelCooldownUntil.get(m.model) ?? 0;
+    return until > now && until - now <= 30 * 1000;
+  });
+  const candidates =
+    ready.length + shortCooldown.length > 0
+      ? [...ready, ...shortCooldown]
+      : FREE_VISION_MODELS.slice(0, 5);
 
   let lastError: unknown;
-  let retriedLiteAfterHydrogenQuota = false;
 
-  for (let i = 0; i < attempts.length; i += 1) {
-    const { model, withThinking } = attempts[i];
+  for (let i = 0; i < candidates.length; i += 1) {
+    const elapsed = Date.now() - startedAt;
+    const remaining = totalBudgetMs - elapsed;
+    if (i > 0 && remaining < 5000) {
+      break;
+    }
+
+    const { model, timeoutMs } = candidates[i];
+    const effectiveTimeout = Math.min(timeoutMs, Math.max(5000, remaining));
+    const attemptStart = Date.now();
+
     try {
-      return await withTimeout(
+      const response = await withTimeout(
         ai.models.generateContent({
           model,
           contents: params.contents as Parameters<
             typeof ai.models.generateContent
           >[0]["contents"],
           config: {
-            ...(withThinking
-              ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
-              : {}),
             systemInstruction: params.systemInstruction,
             responseMimeType: "application/json",
             responseSchema: params.responseSchema as NonNullable<
@@ -360,37 +442,29 @@ async function generateTextWithFallback(
             >["responseSchema"],
           },
         }),
-        40000
+        effectiveTimeout
       );
+      modelCooldownUntil.delete(model);
+      return parseModelJson<T>(response.text);
     } catch (error) {
       lastError = error;
       const msg = error instanceof Error ? error.message : String(error);
-      const isHydrogenDailyQuota =
-        model === "gemini-4-hydrogen" &&
-        (msg.includes("429") || msg.includes("RESOURCE_EXHAUSTED")) &&
-        (msg.includes("per day") || msg.includes("free_tier_requests"));
+      console.warn(
+        `[AI fallback] ${model} failed in ${Date.now() - attemptStart}ms: ${msg
+          .replace(/\s+/g, " ")
+          .slice(0, 180)}`
+      );
+      const shouldTryNext = recordModelFailure(model, msg);
 
-      if (isHydrogenDailyQuota) {
-        skipHydrogenUntil = Date.now() + parseRetryDelayMs(msg);
-        if (!retriedLiteAfterHydrogenQuota) {
-          retriedLiteAfterHydrogenQuota = true;
-          attempts.push({ model: "gemini-3.1-flash-lite", withThinking: false });
-        }
-      }
-
-      const isTransient =
-        msg.includes("503") ||
-        msg.includes("UNAVAILABLE") ||
-        msg.includes("429") ||
-        msg.includes("RESOURCE_EXHAUSTED") ||
-        msg.includes("ECONNRESET") ||
-        msg.includes("ETIMEDOUT");
-
-      if (!isTransient || i === attempts.length - 1) {
+      if (!shouldTryNext || i === candidates.length - 1) {
         throw error;
       }
 
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      // Yield briefly before switching immediately to the next distinct free model
+      if (Date.now() - startedAt + 150 + 5000 >= totalBudgetMs) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 150));
     }
   }
 
@@ -429,168 +503,168 @@ function formatGeminiError(error: unknown): { status: number; message: string } 
     };
   }
   if (raw.includes("429") || raw.includes("RESOURCE_EXHAUSTED")) {
-    const isDailyLimit =
-      parsedMessage.includes("per day") ||
-      parsedMessage.includes("free_tier_requests");
+    const isDailyLimit = isDailyQuotaError(raw) || isDailyQuotaError(parsedMessage);
     return {
       status: 429,
       message: isDailyLimit
         ? "Daily free-tier Gemini API request limit reached for this API key. Upgrading to a billing-enabled API key in Settings > Secrets increases your quota."
-        : "Rate limit reached. Please wait a few seconds and try again.",
+        : "Rate limit reached across the free-tier models. Please wait a few seconds and try again.",
     };
   }
   if (raw.includes("503") || raw.includes("UNAVAILABLE")) {
     return {
-      status: 500,
+      status: 503,
       message:
-        "The AI service is temporarily busy. Please tap again in a few seconds.",
+        "The free-tier AI models are temporarily experiencing high demand. Please tap Retry Uploaded Image in a few seconds.",
     };
   }
   return { status: 500, message: parsedMessage };
 }
 
-async function startServer() {
-  const app = express();
-  app.use(express.json({ limit: "15mb" }));
-  app.use(express.urlencoded({ extended: false, limit: "64kb" }));
+class HttpInputError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
 
-  // 1. Extract visible test rows from a lab report image (in memory only)
-  app.post("/api/extract", async (req, res) => {
-    try {
-      const { imageBase64, mimeType } = req.body as {
-        imageBase64?: string;
-        mimeType?: string;
-      };
+async function executeLabExtract(
+  body: unknown,
+  totalBudgetMs = 20000
+) {
+  const { imageBase64, mimeType } = (body ?? {}) as {
+    imageBase64?: string;
+    mimeType?: string;
+  };
 
-      if (!imageBase64 || typeof imageBase64 !== "string") {
-        res.status(400).json({ error: "No report image was provided." });
-        return;
-      }
+  if (!imageBase64 || typeof imageBase64 !== "string") {
+    throw new HttpInputError(400, "No report image was provided.");
+  }
 
-      const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, "");
-      const safeMime =
-        mimeType && mimeType.startsWith("image/") ? mimeType : "image/png";
+  const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, "");
+  const safeMime =
+    mimeType && mimeType.startsWith("image/") ? mimeType : "image/png";
 
-      const ai = getAiClient();
+  const ai = getAiClient();
 
-      const response = await generateTextWithFallback(ai, {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: safeMime,
-                data: cleanBase64,
-              },
-            },
-            {
-              text: "Read this lab report image and extract ONLY the visible lab test rows (test name, observed value, unit, and printed reference range), plus any clearly printed report date and follow-up instruction if present. Follow the safety rules strictly.",
-            },
-          ],
+  const parsed = await generateJsonWithFallback<{
+    reportReadable?: boolean;
+    documentNote?: string;
+    printedDocumentDate?: string;
+    followUp?: RawFollowUpInput;
+    rows?: ExtractedRow[];
+  }>(ai, {
+    totalBudgetMs,
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: safeMime,
+            data: cleanBase64,
+          },
         },
-        systemInstruction: [
-          "You are a careful medical lab report transcription assistant.",
-          "Extract ONLY what is visibly printed in the image: testName, value, unit, and referenceRange.",
-          "NEVER guess, invent, or fill in standard medical reference ranges from memory if a range is missing, cut off, blurry, or smudged.",
-          "NEVER diagnose conditions or recommend treatments.",
-          "If a test value or reference range is unreadable, blurry, smudged, cut off, or missing, set that field to exact text 'Needs review', set needsReview to true, and give a short plain reason in reviewReason (e.g. 'Value is smudged' or 'Reference range not visible').",
-          "If a test has no unit printed and clearly requires none (or none is visible), leave unit as '' unless the unit text itself is smudged/unreadable, in which case set unit to 'Needs review'.",
-          "Ignore patient names, lab headers, doctor signatures, prescriptions, and medicine lists.",
-          "For printedDocumentDate: extract the report date ONLY if an exact calendar date is clearly printed (formatted YYYY-MM-DD), otherwise ''.",
-          "For followUp: ONLY if a follow-up visit, repeat test date, or review instruction is visibly written on the report, set hasFollowUp true and copy the exact text into sourceInstruction. Put an ISO date YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate or guess dates from phrases like 'after 2 weeks'), put the raw date text in printedDateRaw, put 24h HH:MM in printedTime ONLY if a clock time is explicitly printed (NEVER invent a default time). If the date, time, or instruction is missing, relative, or smudged, set isUnclear true with a brief unclearReason. If no follow-up instruction appears on the report, set hasFollowUp false and all followUp strings to ''.",
-          "For each row's location: ONLY set reliable: true with normalized 0-to-1000 coordinates [ymin, xmin, ymax, xmax] bounding that printed row (test name and value) when you can locate the row cleanly and reliably on the image. If the image is tilted, blurry, handwritten, cropped, or you are at all uncertain of exact row coordinates, set reliable: false and 0 for all four numbers. NEVER guess coordinates.",
-          "If the image is a doctor's prescription, consultation note, bill, or non-lab document with NO lab test table/results, return an empty rows array, set reportReadable to false, and explain briefly in documentNote (without naming diseases, diagnosing, or explaining medicines) that it appears to be a prescription or non-lab document rather than a lab test report with values and reference ranges.",
-        ].join(" "),
-        responseSchema: {
+        {
+          text: "Read this lab report image and extract ONLY the visible lab test rows (test name, observed value, unit, and printed reference range), plus any clearly printed report date and follow-up instruction if present. Follow the safety rules strictly.",
+        },
+      ],
+    },
+    systemInstruction: [
+      "You are a careful medical lab report transcription assistant.",
+      "Extract ONLY what is visibly printed in the image: testName, value, unit, and referenceRange.",
+      "NEVER guess, invent, or fill in standard medical reference ranges from memory if a range is missing, cut off, blurry, or smudged.",
+      "NEVER diagnose conditions or recommend treatments.",
+      "If a test value or reference range is unreadable, blurry, smudged, cut off, or missing, set that field to exact text 'Needs review', set needsReview to true, and give a short plain reason in reviewReason (e.g. 'Value is smudged' or 'Reference range not visible').",
+      "If a test has no unit printed and clearly requires none (or none is visible), leave unit as '' unless the unit text itself is smudged/unreadable, in which case set unit to 'Needs review'.",
+      "Ignore patient names, lab headers, doctor signatures, prescriptions, and medicine lists.",
+      "For printedDocumentDate: extract the report date ONLY if an exact calendar date is clearly printed (formatted YYYY-MM-DD), otherwise ''.",
+      "For followUp: ONLY if a follow-up visit, repeat test date, or review instruction is visibly written on the report, set hasFollowUp true and copy the exact text into sourceInstruction. Put an ISO date YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate or guess dates from phrases like 'after 2 weeks'), put the raw date text in printedDateRaw, put 24h HH:MM in printedTime ONLY if a clock time is explicitly printed (NEVER invent a default time). If the date, time, or instruction is missing, relative, or smudged, set isUnclear true with a brief unclearReason. If no follow-up instruction appears on the report, set hasFollowUp false and all followUp strings to ''.",
+      "For each row's location: ONLY set reliable: true with normalized 0-to-1000 coordinates [ymin, xmin, ymax, xmax] bounding that printed row (test name and value) when you can locate the row cleanly and reliably on the image. If the image is tilted, blurry, handwritten, cropped, or you are at all uncertain of exact row coordinates, set reliable: false and 0 for all four numbers. NEVER guess coordinates.",
+      "If the image is a doctor's prescription, consultation note, bill, or non-lab document with NO lab test table/results, return an empty rows array, set reportReadable to false, and explain briefly in documentNote (without naming diseases, diagnosing, or explaining medicines) that it appears to be a prescription or non-lab document rather than a lab test report with values and reference ranges.",
+    ].join(" "),
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        reportReadable: {
+          type: Type.BOOLEAN,
+          description:
+            "True if at least one lab test row could be identified on the image.",
+        },
+        documentNote: {
+          type: Type.STRING,
+          description:
+            "Short plain-language note if no lab tests were found (e.g. blurry image or doctor's prescription instead of lab report). Empty string if rows were found.",
+        },
+        printedDocumentDate: {
+          type: Type.STRING,
+          description:
+            "Printed report date in YYYY-MM-DD format ONLY if clearly visible, otherwise empty string.",
+        },
+        followUp: {
           type: Type.OBJECT,
           properties: {
-            reportReadable: {
-              type: Type.BOOLEAN,
-              description:
-                "True if at least one lab test row could be identified on the image.",
-            },
-            documentNote: {
-              type: Type.STRING,
-              description:
-                "Short plain-language note if no lab tests were found (e.g. blurry image or doctor's prescription instead of lab report). Empty string if rows were found.",
-            },
-            printedDocumentDate: {
-              type: Type.STRING,
-              description:
-                "Printed report date in YYYY-MM-DD format ONLY if clearly visible, otherwise empty string.",
-            },
-            followUp: {
-              type: Type.OBJECT,
-              properties: {
-                hasFollowUp: { type: Type.BOOLEAN },
-                sourceInstruction: { type: Type.STRING },
-                printedDate: { type: Type.STRING },
-                printedDateRaw: { type: Type.STRING },
-                printedTime: { type: Type.STRING },
-                isUnclear: { type: Type.BOOLEAN },
-                unclearReason: { type: Type.STRING },
-              },
-              required: [
-                "hasFollowUp",
-                "sourceInstruction",
-                "printedDate",
-                "printedDateRaw",
-                "printedTime",
-                "isUnclear",
-                "unclearReason",
-              ],
-            },
-            rows: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  testName: { type: Type.STRING },
-                  value: { type: Type.STRING },
-                  unit: { type: Type.STRING },
-                  referenceRange: { type: Type.STRING },
-                  needsReview: { type: Type.BOOLEAN },
-                  reviewReason: { type: Type.STRING },
-                  location: {
-                    type: Type.OBJECT,
-                    properties: {
-                      reliable: { type: Type.BOOLEAN },
-                      ymin: { type: Type.NUMBER },
-                      xmin: { type: Type.NUMBER },
-                      ymax: { type: Type.NUMBER },
-                      xmax: { type: Type.NUMBER },
-                    },
-                    required: ["reliable", "ymin", "xmin", "ymax", "xmax"],
-                  },
-                },
-                required: [
-                  "testName",
-                  "value",
-                  "unit",
-                  "referenceRange",
-                  "needsReview",
-                  "reviewReason",
-                  "location",
-                ],
-              },
-            },
+            hasFollowUp: { type: Type.BOOLEAN },
+            sourceInstruction: { type: Type.STRING },
+            printedDate: { type: Type.STRING },
+            printedDateRaw: { type: Type.STRING },
+            printedTime: { type: Type.STRING },
+            isUnclear: { type: Type.BOOLEAN },
+            unclearReason: { type: Type.STRING },
           },
           required: [
-            "reportReadable",
-            "documentNote",
-            "printedDocumentDate",
-            "followUp",
-            "rows",
+            "hasFollowUp",
+            "sourceInstruction",
+            "printedDate",
+            "printedDateRaw",
+            "printedTime",
+            "isUnclear",
+            "unclearReason",
           ],
         },
-      });
-
-      const parsed = JSON.parse((response.text ?? "{}").trim()) as {
-        reportReadable?: boolean;
-        documentNote?: string;
-        printedDocumentDate?: string;
-        followUp?: RawFollowUpInput;
-        rows?: ExtractedRow[];
-      };
+        rows: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              testName: { type: Type.STRING },
+              value: { type: Type.STRING },
+              unit: { type: Type.STRING },
+              referenceRange: { type: Type.STRING },
+              needsReview: { type: Type.BOOLEAN },
+              reviewReason: { type: Type.STRING },
+              location: {
+                type: Type.OBJECT,
+                properties: {
+                  reliable: { type: Type.BOOLEAN },
+                  ymin: { type: Type.NUMBER },
+                  xmin: { type: Type.NUMBER },
+                  ymax: { type: Type.NUMBER },
+                  xmax: { type: Type.NUMBER },
+                },
+                required: ["reliable", "ymin", "xmin", "ymax", "xmax"],
+              },
+            },
+            required: [
+              "testName",
+              "value",
+              "unit",
+              "referenceRange",
+              "needsReview",
+              "reviewReason",
+              "location",
+            ],
+          },
+        },
+      },
+      required: [
+        "reportReadable",
+        "documentNote",
+        "printedDocumentDate",
+        "followUp",
+        "rows",
+      ],
+    },
+  });
 
       const rawRows = (parsed.rows ?? []).map((row, index) => {
         const valueMissing = isNeedsReviewText(row.value);
@@ -632,108 +706,101 @@ async function startServer() {
       const rows = dedupeOverlappingLocations(rawRows);
       const cleanDocDate = (parsed.printedDocumentDate ?? "").trim();
 
-      res.json({
-        reportReadable: Boolean(parsed.reportReadable && rows.length > 0),
-        documentNote: (parsed.documentNote ?? "").trim(),
-        printedDocumentDate: isValidIsoDate(cleanDocDate) ? cleanDocDate : "",
-        followUp: normalizeFollowUp(parsed.followUp),
-        rows,
-      });
-    } catch (error) {
-      const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
-    }
-  });
+  return {
+    reportReadable: Boolean(parsed.reportReadable && rows.length > 0),
+    documentNote: (parsed.documentNote ?? "").trim(),
+    printedDocumentDate: isValidIsoDate(cleanDocDate) ? cleanDocDate : "",
+    followUp: normalizeFollowUp(parsed.followUp),
+    rows,
+  };
+}
 
-  // 2. Compare strictly against printed ranges and explain in simple Kannada + English
-  app.post("/api/explain", async (req, res) => {
-    try {
-      const { rows } = req.body as { rows?: LabRowInput[] };
+async function executeLabExplain(
+  body: unknown,
+  totalBudgetMs = 20000
+) {
+  const { rows } = (body ?? {}) as { rows?: LabRowInput[] };
 
-      if (!Array.isArray(rows) || rows.length === 0) {
-        res
-          .status(400)
-          .json({ error: "Please include at least one lab test row." });
-        return;
-      }
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new HttpInputError(400, "Please include at least one lab test row.");
+  }
 
-      const ai = getAiClient();
+  const ai = getAiClient();
 
-      const sanitizedRows = rows.map((r) => ({
-        id: r.id,
-        testName: (r.testName ?? "").trim() || "Needs review",
-        value: (r.value ?? "").trim() || "Needs review",
-        unit: (r.unit ?? "").trim(),
-        referenceRange: (r.referenceRange ?? "").trim() || "Needs review",
-        sourceLocation: sanitizeDocumentLocation(r.sourceLocation, false),
-      }));
+  const sanitizedRows = rows.map((r) => ({
+    id: r.id,
+    testName: (r.testName ?? "").trim() || "Needs review",
+    value: (r.value ?? "").trim() || "Needs review",
+    unit: (r.unit ?? "").trim(),
+    referenceRange: (r.referenceRange ?? "").trim() || "Needs review",
+    sourceLocation: sanitizeDocumentLocation(r.sourceLocation, false),
+  }));
 
-      const rowsForPrompt = sanitizedRows.map(
-        ({ sourceLocation: _loc, ...rest }) => rest
-      );
+  const rowsForPrompt = sanitizedRows.map(
+    ({ sourceLocation: _loc, ...rest }) => rest
+  );
 
-      const response = await generateTextWithFallback(ai, {
-        contents: JSON.stringify({ tests: rowsForPrompt }),
-        systemInstruction: [
-          "You are SwasthyaVaani, a gentle, clear patient communication helper for Kannada-speaking patients.",
-          "STRICT SAFETY RULES:",
-          "1. Compare each test's observed value ONLY against the referenceRange text provided for that exact row. NEVER use external medical knowledge to invent or substitute a reference range.",
-          "2. If testName, value, or referenceRange is 'Needs review', blank, unreadable, non-numeric when a number is needed, or has an ambiguous multi-group range where you would have to guess (e.g. Male vs Female not specified), you MUST set status to 'needs_review' and kindly ask the patient to check their paper report or ask their doctor.",
-          "3. NEVER diagnose any disease or medical condition (do NOT say 'you have diabetes' or 'you have anemia').",
-          "4. NEVER recommend treatments, home remedies, diets, medicines, or dosage changes.",
-          "5. Use warm, everyday, spoken-style simple Kannada (ಸರಳ ಕನ್ನಡ) that a patient or elderly family member can easily understand. Keep medical test names understandable (you may mention the common Kannada meaning like ರಕ್ತದ ಸಕ್ಕರೆ / ಹಿಮೋಗ್ಲೋಬಿನ್ in simple words).",
-          "6. Produce matching plain, reassuring English in englishSummary and overallEnglishSummary.",
-          "7. For overallKannadaSpeech, write a natural 3 to 5 sentence spoken summary in pure Kannada script (avoid English abbreviations or symbols like '<' or '-' that sound awkward when read aloud; write ranges naturally in Kannada words if mentioned, and always end by advising the patient to discuss the report with their doctor).",
-        ].join(" "),
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            rows: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  id: { type: Type.STRING },
-                  status: {
-                    type: Type.STRING,
-                    description:
-                      "One of: within_range, below_range, above_range, needs_review",
-                  },
-                  kannadaSummary: { type: Type.STRING },
-                  englishSummary: { type: Type.STRING },
-                },
-                required: [
-                  "id",
-                  "status",
-                  "kannadaSummary",
-                  "englishSummary",
-                ],
+  const parsed = await generateJsonWithFallback<{
+    rows?: Array<{
+      id: string;
+      status: string;
+      kannadaSummary: string;
+      englishSummary: string;
+    }>;
+    overallKannadaSummary?: string;
+    overallKannadaSpeech?: string;
+    overallEnglishSummary?: string;
+  }>(ai, {
+    totalBudgetMs,
+    contents: JSON.stringify({ tests: rowsForPrompt }),
+    systemInstruction: [
+      "You are SwasthyaVaani, a gentle, clear patient communication helper for Kannada-speaking patients.",
+      "STRICT SAFETY RULES:",
+      "1. Compare each test's observed value ONLY against the referenceRange text provided for that exact row. NEVER use external medical knowledge to invent or substitute a reference range.",
+      "2. If testName, value, or referenceRange is 'Needs review', blank, unreadable, non-numeric when a number is needed, or has an ambiguous multi-group range where you would have to guess (e.g. Male vs Female not specified), you MUST set status to 'needs_review' and kindly ask the patient to check their paper report or ask their doctor.",
+      "3. NEVER diagnose any disease or medical condition (do NOT say 'you have diabetes' or 'you have anemia').",
+      "4. NEVER recommend treatments, home remedies, diets, medicines, or dosage changes.",
+      "5. Use warm, everyday, spoken-style simple Kannada (ಸರಳ ಕನ್ನಡ) that a patient or elderly family member can easily understand. Keep medical test names understandable (you may mention the common Kannada meaning like ರಕ್ತದ ಸಕ್ಕರೆ / ಹಿಮೋಗ್ಲೋಬಿನ್ in simple words).",
+      "6. Produce matching plain, reassuring English in englishSummary and overallEnglishSummary.",
+      "7. For overallKannadaSpeech, write a natural 3 to 5 sentence spoken summary in pure Kannada script (avoid English abbreviations or symbols like '<' or '-' that sound awkward when read aloud; write ranges naturally in Kannada words if mentioned, and always end by advising the patient to discuss the report with their doctor).",
+    ].join(" "),
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        rows: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              id: { type: Type.STRING },
+              status: {
+                type: Type.STRING,
+                description:
+                  "One of: within_range, below_range, above_range, needs_review",
               },
+              kannadaSummary: { type: Type.STRING },
+              englishSummary: { type: Type.STRING },
             },
-            overallKannadaSummary: { type: Type.STRING },
-            overallKannadaSpeech: { type: Type.STRING },
-            overallEnglishSummary: { type: Type.STRING },
+            required: [
+              "id",
+              "status",
+              "kannadaSummary",
+              "englishSummary",
+            ],
           },
-          required: [
-            "rows",
-            "overallKannadaSummary",
-            "overallKannadaSpeech",
-            "overallEnglishSummary",
-          ],
         },
-      });
-
-      const parsed = JSON.parse((response.text ?? "{}").trim()) as {
-        rows?: Array<{
-          id: string;
-          status: string;
-          kannadaSummary: string;
-          englishSummary: string;
-        }>;
-        overallKannadaSummary?: string;
-        overallKannadaSpeech?: string;
-        overallEnglishSummary?: string;
-      };
+        overallKannadaSummary: { type: Type.STRING },
+        overallKannadaSpeech: { type: Type.STRING },
+        overallEnglishSummary: { type: Type.STRING },
+      },
+      required: [
+        "rows",
+        "overallKannadaSummary",
+        "overallKannadaSpeech",
+        "overallEnglishSummary",
+      ],
+    },
+  });
 
       const aiMap = new Map(
         (parsed.rows ?? []).map((item) => [item.id, item])
@@ -787,172 +854,167 @@ async function startServer() {
         };
       });
 
-      res.json({
-        rows: explainedRows,
-        overallKannadaSummary:
-          parsed.overallKannadaSummary ||
-          "ನಿಮ್ಮ ವರದಿಯ ವಿವರಗಳನ್ನು ಕೆಳಗೆ ನೀಡಲಾಗಿದೆ. ದಯವಿಟ್ಟು ಸಂಪೂರ್ಣ ಸಲಹೆಗಾಗಿ ನಿಮ್ಮ ವೈದ್ಯರನ್ನು ಸಂಪರ್ಕಿಸಿ.",
-        overallKannadaSpeech:
-          parsed.overallKannadaSpeech ||
-          parsed.overallKannadaSummary ||
-          "ನಿಮ್ಮ ವರದಿಯ ವಿವರಗಳನ್ನು ಕೆಳಗೆ ನೀಡಲಾಗಿದೆ. ದಯವಿಟ್ಟು ನಿಮ್ಮ ವೈದ್ಯರನ್ನು ಭೇಟಿ ಮಾಡಿ ಸಲಹೆ ಪಡೆಯಿರಿ.",
-        overallEnglishSummary:
-          parsed.overallEnglishSummary ||
-          "Here is a simple comparison against the reference ranges printed on your report. Please share these results with your doctor.",
-      });
-    } catch (error) {
-      const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
-    }
-  });
+  return {
+    rows: explainedRows,
+    overallKannadaSummary:
+      parsed.overallKannadaSummary ||
+      "ನಿಮ್ಮ ವರದಿಯ ವಿವರಗಳನ್ನು ಕೆಳಗೆ ನೀಡಲಾಗಿದೆ. ದಯವಿಟ್ಟು ಸಂಪೂರ್ಣ ಸಲಹೆಗಾಗಿ ನಿಮ್ಮ ವೈದ್ಯರನ್ನು ಸಂಪರ್ಕಿಸಿ.",
+    overallKannadaSpeech:
+      parsed.overallKannadaSpeech ||
+      parsed.overallKannadaSummary ||
+      "ನಿಮ್ಮ ವರದಿಯ ವಿವರಗಳನ್ನು ಕೆಳಗೆ ನೀಡಲಾಗಿದೆ. ದಯವಿಟ್ಟು ನಿಮ್ಮ ವೈದ್ಯರನ್ನು ಭೇಟಿ ಮಾಡಿ ಸಲಹೆ ಪಡೆಯಿರಿ.",
+    overallEnglishSummary:
+      parsed.overallEnglishSummary ||
+      "Here is a simple comparison against the reference ranges printed on your report. Please share these results with your doctor.",
+  };
+}
 
-  // 3. Extract printed medicine rows from a prescription image (in memory only)
-  app.post("/api/prescription/extract", async (req, res) => {
-    try {
-      const { imageBase64, mimeType } = req.body as {
-        imageBase64?: string;
-        mimeType?: string;
-      };
+async function executePrescriptionExtract(
+  body: unknown,
+  totalBudgetMs = 20000
+) {
+  const { imageBase64, mimeType } = (body ?? {}) as {
+    imageBase64?: string;
+    mimeType?: string;
+  };
 
-      if (!imageBase64 || typeof imageBase64 !== "string") {
-        res.status(400).json({ error: "No prescription image was provided." });
-        return;
-      }
+  if (!imageBase64 || typeof imageBase64 !== "string") {
+    throw new HttpInputError(400, "No prescription image was provided.");
+  }
 
-      const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, "");
-      const safeMime =
-        mimeType && mimeType.startsWith("image/") ? mimeType : "image/png";
+  const cleanBase64 = imageBase64.replace(/^data:[^;]+;base64,/, "");
+  const safeMime =
+    mimeType && mimeType.startsWith("image/") ? mimeType : "image/png";
 
-      const ai = getAiClient();
+  const ai = getAiClient();
 
-      const response = await generateTextWithFallback(ai, {
-        contents: {
-          parts: [
-            {
-              inlineData: {
-                mimeType: safeMime,
-                data: cleanBase64,
-              },
-            },
-            {
-              text: "Read this printed prescription image and extract ONLY each visible medicine row: medicine name and strength, dose or dosage pattern, timing (including before/after food if stated), frequency and duration if stated, any printed instructions, plus any clearly printed prescription date and follow-up visit instruction if present. Keep dosage codes visible as written. Do not guess unclear handwriting or shorthand or invent follow-up dates.",
-            },
-          ],
+  const parsed = await generateJsonWithFallback<{
+    documentReadable?: boolean;
+    documentNote?: string;
+    printedDocumentDate?: string;
+    followUp?: RawFollowUpInput;
+    rows?: Array<{
+      medicineAndStrength?: string;
+      doseOrPattern?: string;
+      timing?: string;
+      frequencyAndDuration?: string;
+      printedInstructions?: string;
+      uncertainFields?: string[];
+      needsReview?: boolean;
+      reviewReason?: string;
+      location?: RawLocationInput;
+    }>;
+  }>(ai, {
+    totalBudgetMs,
+    contents: {
+      parts: [
+        {
+          inlineData: {
+            mimeType: safeMime,
+            data: cleanBase64,
+          },
         },
-        systemInstruction: [
-          "You are a careful printed prescription transcription assistant.",
-          "Extract ONLY what is visibly printed for each medicine:",
-          "1. medicineAndStrength: exact medicine name and strength as printed (e.g. 'Tab. Paracetamol 500 mg').",
-          "2. doseOrPattern: exact dose or dosage pattern code as printed (e.g. '1-0-1', '1-0-0', '5 ml', '1 tablet'). Keep standard printed dosage codes visible verbatim.",
-          "3. timing: timing including before or after food ONLY if stated (e.g. 'After food', 'Before breakfast'). Leave empty string '' if not printed.",
-          "4. frequencyAndDuration: frequency and duration ONLY if stated (e.g. 'Twice daily · 5 days'). Leave empty string '' if not printed.",
-          "5. printedInstructions: any additional printed instructions ONLY if stated (e.g. 'Swallow whole with water'). Leave empty string '' if not printed.",
-          "STRICT SAFETY RULES:",
-          "- NEVER diagnose conditions, NEVER suggest alternative medicines or dose changes, and NEVER check drug interactions.",
-          "- Keep standard printed dosage codes like '1-0-1' visible verbatim.",
-          "- If any field has unclear handwriting, smudged digits, or ambiguous shorthand (like 'PRN', 'SOS', 'HS', 'OD', 'BD' without plain words printed), put the exact visible snippet (or 'Unreadable') in that field, add the field key to uncertainFields, set needsReview to true, and explain briefly in reviewReason. Do NOT guess its meaning.",
-          "- Ignore patient names, addresses, phone numbers, and diagnosis text.",
-          "- For printedDocumentDate: extract the prescription date ONLY if clearly printed as YYYY-MM-DD, else ''.",
-          "- For followUp: ONLY if a follow-up appointment, review date, or return instruction is visibly written on the prescription, set hasFollowUp true and copy the exact text into sourceInstruction. Put YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate dates from 'after 5 days'), put raw date text in printedDateRaw, and put 24h HH:MM in printedTime ONLY if explicitly printed (NEVER invent a time). Set isUnclear true with unclearReason if date, time, or text is missing, relative, or smudged. If no follow-up instruction appears, set hasFollowUp false and all strings ''.",
-          "- For each row's location: ONLY set reliable: true with normalized 0-to-1000 coordinates [ymin, xmin, ymax, xmax] bounding that printed medicine line when you can locate it cleanly and reliably on the image. If handwriting is messy, tilted, overlapping, blurry, or you are uncertain of exact row coordinates, set reliable: false and 0 for all four numbers. NEVER guess coordinates.",
-          "- If the image is a lab test report with reference ranges (and no medicines) or is unreadable, return rows: [], documentReadable: false, and explain briefly in documentNote (suggesting Lab Report mode if it looks like a lab report).",
-        ].join(" "),
-        responseSchema: {
+        {
+          text: "Read this printed prescription image and extract ONLY each visible medicine row: medicine name and strength, dose or dosage pattern, timing (including before/after food if stated), frequency and duration if stated, any printed instructions, plus any clearly printed prescription date and follow-up visit instruction if present. Keep dosage codes visible as written. Do not guess unclear handwriting or shorthand or invent follow-up dates.",
+        },
+      ],
+    },
+    systemInstruction: [
+      "You are a careful printed prescription transcription assistant.",
+      "Extract ONLY what is visibly printed for each medicine:",
+      "1. medicineAndStrength: exact medicine name and strength as printed (e.g. 'Tab. Paracetamol 500 mg').",
+      "2. doseOrPattern: exact dose or dosage pattern code as printed (e.g. '1-0-1', '1-0-0', '5 ml', '1 tablet'). Keep standard printed dosage codes visible verbatim.",
+      "3. timing: timing including before or after food ONLY if stated (e.g. 'After food', 'Before breakfast'). Leave empty string '' if not printed.",
+      "4. frequencyAndDuration: frequency and duration ONLY if stated (e.g. 'Twice daily · 5 days'). Leave empty string '' if not printed.",
+      "5. printedInstructions: any additional printed instructions ONLY if stated (e.g. 'Swallow whole with water'). Leave empty string '' if not printed.",
+      "STRICT SAFETY RULES:",
+      "- NEVER diagnose conditions, NEVER suggest alternative medicines or dose changes, and NEVER check drug interactions.",
+      "- Keep standard printed dosage codes like '1-0-1' visible verbatim.",
+      "- If any field has unclear handwriting, smudged digits, or ambiguous shorthand (like 'PRN', 'SOS', 'HS', 'OD', 'BD' without plain words printed), put the exact visible snippet (or 'Unreadable') in that field, add the field key to uncertainFields, set needsReview to true, and explain briefly in reviewReason. Do NOT guess its meaning.",
+      "- Ignore patient names, addresses, phone numbers, and diagnosis text.",
+      "- For printedDocumentDate: extract the prescription date ONLY if clearly printed as YYYY-MM-DD, else ''.",
+      "- For followUp: ONLY if a follow-up appointment, review date, or return instruction is visibly written on the prescription, set hasFollowUp true and copy the exact text into sourceInstruction. Put YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate dates from 'after 5 days'), put raw date text in printedDateRaw, and put 24h HH:MM in printedTime ONLY if explicitly printed (NEVER invent a time). Set isUnclear true with unclearReason if date, time, or text is missing, relative, or smudged. If no follow-up instruction appears, set hasFollowUp false and all strings ''.",
+      "- For each row's location: ONLY set reliable: true with normalized 0-to-1000 coordinates [ymin, xmin, ymax, xmax] bounding that printed medicine line when you can locate it cleanly and reliably on the image. If handwriting is messy, tilted, overlapping, blurry, or you are uncertain of exact row coordinates, set reliable: false and 0 for all four numbers. NEVER guess coordinates.",
+      "- If the image is a lab test report with reference ranges (and no medicines) or is unreadable, return rows: [], documentReadable: false, and explain briefly in documentNote (suggesting Lab Report mode if it looks like a lab report).",
+    ].join(" "),
+    responseSchema: {
+      type: Type.OBJECT,
+      properties: {
+        documentReadable: { type: Type.BOOLEAN },
+        documentNote: { type: Type.STRING },
+        printedDocumentDate: { type: Type.STRING },
+        followUp: {
           type: Type.OBJECT,
           properties: {
-            documentReadable: { type: Type.BOOLEAN },
-            documentNote: { type: Type.STRING },
-            printedDocumentDate: { type: Type.STRING },
-            followUp: {
-              type: Type.OBJECT,
-              properties: {
-                hasFollowUp: { type: Type.BOOLEAN },
-                sourceInstruction: { type: Type.STRING },
-                printedDate: { type: Type.STRING },
-                printedDateRaw: { type: Type.STRING },
-                printedTime: { type: Type.STRING },
-                isUnclear: { type: Type.BOOLEAN },
-                unclearReason: { type: Type.STRING },
-              },
-              required: [
-                "hasFollowUp",
-                "sourceInstruction",
-                "printedDate",
-                "printedDateRaw",
-                "printedTime",
-                "isUnclear",
-                "unclearReason",
-              ],
-            },
-            rows: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  medicineAndStrength: { type: Type.STRING },
-                  doseOrPattern: { type: Type.STRING },
-                  timing: { type: Type.STRING },
-                  frequencyAndDuration: { type: Type.STRING },
-                  printedInstructions: { type: Type.STRING },
-                  uncertainFields: {
-                    type: Type.ARRAY,
-                    items: { type: Type.STRING },
-                  },
-                  needsReview: { type: Type.BOOLEAN },
-                  reviewReason: { type: Type.STRING },
-                  location: {
-                    type: Type.OBJECT,
-                    properties: {
-                      reliable: { type: Type.BOOLEAN },
-                      ymin: { type: Type.NUMBER },
-                      xmin: { type: Type.NUMBER },
-                      ymax: { type: Type.NUMBER },
-                      xmax: { type: Type.NUMBER },
-                    },
-                    required: ["reliable", "ymin", "xmin", "ymax", "xmax"],
-                  },
-                },
-                required: [
-                  "medicineAndStrength",
-                  "doseOrPattern",
-                  "timing",
-                  "frequencyAndDuration",
-                  "printedInstructions",
-                  "uncertainFields",
-                  "needsReview",
-                  "reviewReason",
-                  "location",
-                ],
-              },
-            },
+            hasFollowUp: { type: Type.BOOLEAN },
+            sourceInstruction: { type: Type.STRING },
+            printedDate: { type: Type.STRING },
+            printedDateRaw: { type: Type.STRING },
+            printedTime: { type: Type.STRING },
+            isUnclear: { type: Type.BOOLEAN },
+            unclearReason: { type: Type.STRING },
           },
           required: [
-            "documentReadable",
-            "documentNote",
-            "printedDocumentDate",
-            "followUp",
-            "rows",
+            "hasFollowUp",
+            "sourceInstruction",
+            "printedDate",
+            "printedDateRaw",
+            "printedTime",
+            "isUnclear",
+            "unclearReason",
           ],
         },
-      });
-
-      const parsed = JSON.parse((response.text ?? "{}").trim()) as {
-        documentReadable?: boolean;
-        documentNote?: string;
-        printedDocumentDate?: string;
-        followUp?: RawFollowUpInput;
-        rows?: Array<{
-          medicineAndStrength?: string;
-          doseOrPattern?: string;
-          timing?: string;
-          frequencyAndDuration?: string;
-          printedInstructions?: string;
-          uncertainFields?: string[];
-          needsReview?: boolean;
-          reviewReason?: string;
-          location?: RawLocationInput;
-        }>;
-      };
+        rows: {
+          type: Type.ARRAY,
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              medicineAndStrength: { type: Type.STRING },
+              doseOrPattern: { type: Type.STRING },
+              timing: { type: Type.STRING },
+              frequencyAndDuration: { type: Type.STRING },
+              printedInstructions: { type: Type.STRING },
+              uncertainFields: {
+                type: Type.ARRAY,
+                items: { type: Type.STRING },
+              },
+              needsReview: { type: Type.BOOLEAN },
+              reviewReason: { type: Type.STRING },
+              location: {
+                type: Type.OBJECT,
+                properties: {
+                  reliable: { type: Type.BOOLEAN },
+                  ymin: { type: Type.NUMBER },
+                  xmin: { type: Type.NUMBER },
+                  ymax: { type: Type.NUMBER },
+                  xmax: { type: Type.NUMBER },
+                },
+                required: ["reliable", "ymin", "xmin", "ymax", "xmax"],
+              },
+            },
+            required: [
+              "medicineAndStrength",
+              "doseOrPattern",
+              "timing",
+              "frequencyAndDuration",
+              "printedInstructions",
+              "uncertainFields",
+              "needsReview",
+              "reviewReason",
+              "location",
+            ],
+          },
+        },
+      },
+      required: [
+        "documentReadable",
+        "documentNote",
+        "printedDocumentDate",
+        "followUp",
+        "rows",
+      ],
+    },
+  });
 
       const validFieldKeys = new Set([
         "medicineAndStrength",
@@ -1038,154 +1100,147 @@ async function startServer() {
       const rows = dedupeOverlappingLocations(rawRows);
       const cleanRxDate = (parsed.printedDocumentDate ?? "").trim();
 
-      res.json({
-        documentReadable: Boolean(parsed.documentReadable && rows.length > 0),
-        documentNote: (parsed.documentNote ?? "").trim(),
-        printedDocumentDate: isValidIsoDate(cleanRxDate) ? cleanRxDate : "",
-        followUp: normalizeFollowUp(parsed.followUp),
-        rows,
-      });
-    } catch (error) {
-      const formatted = formatGeminiError(error);
-      res.status(formatted.status).json({ error: formatted.message });
-    }
+  return {
+    documentReadable: Boolean(parsed.documentReadable && rows.length > 0),
+    documentNote: (parsed.documentNote ?? "").trim(),
+    printedDocumentDate: isValidIsoDate(cleanRxDate) ? cleanRxDate : "",
+    followUp: normalizeFollowUp(parsed.followUp),
+    rows,
+  };
+}
+
+async function executePrescriptionExplain(
+  body: unknown,
+  totalBudgetMs = 20000
+) {
+  const { rows } = (body ?? {}) as {
+    rows?: Array<{
+      id: string;
+      medicineAndStrength?: string;
+      doseOrPattern?: string;
+      timing?: string;
+      frequencyAndDuration?: string;
+      printedInstructions?: string;
+      needsReview?: boolean;
+      confirmed?: boolean;
+      sourceLocation?: RawLocationInput;
+    }>;
+  };
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    throw new HttpInputError(400, "Please include at least one medicine row.");
+  }
+
+  const normalizedRows = rows.map((r) => {
+    const med = (r.medicineAndStrength ?? "").trim() || "Needs review";
+    const dose = (r.doseOrPattern ?? "").trim() || "Needs review";
+    const timing = (r.timing ?? "").trim();
+    const freq = (r.frequencyAndDuration ?? "").trim();
+    const instr = (r.printedInstructions ?? "").trim();
+
+    const hasReviewField =
+      Boolean(r.needsReview) ||
+      r.confirmed === false ||
+      isNeedsReviewText(med) ||
+      isNeedsReviewText(dose) ||
+      timing.toLowerCase() === "needs review" ||
+      freq.toLowerCase() === "needs review" ||
+      instr.toLowerCase() === "needs review";
+
+    return {
+      id: r.id,
+      medicineAndStrength: med,
+      doseOrPattern: dose,
+      timing,
+      frequencyAndDuration: freq,
+      printedInstructions: instr,
+      isConfirmed: !hasReviewField,
+      sourceLocation: sanitizeDocumentLocation(r.sourceLocation, false),
+    };
   });
 
-  // 4. Explain confirmed prescription instructions in simple Kannada & create reminders ONLY for confirmed rows
-  app.post("/api/prescription/explain", async (req, res) => {
-    try {
-      const { rows } = req.body as {
-        rows?: Array<{
-          id: string;
-          medicineAndStrength?: string;
-          doseOrPattern?: string;
-          timing?: string;
-          frequencyAndDuration?: string;
-          printedInstructions?: string;
-          needsReview?: boolean;
-          confirmed?: boolean;
-          sourceLocation?: RawLocationInput;
-        }>;
-      };
+  const confirmedOnly = normalizedRows
+    .filter((r) => r.isConfirmed)
+    .map(({ sourceLocation: _loc, ...rest }) => rest);
+  const ai = getAiClient();
 
-      if (!Array.isArray(rows) || rows.length === 0) {
-        res.status(400).json({
-          error: "Please include at least one medicine row.",
-        });
-        return;
-      }
+  let aiRowsMap = new Map<
+    string,
+    {
+      kannadaSummary: string;
+      englishSummary: string;
+      scheduleLabelKn: string;
+      scheduleLabelEn: string;
+    }
+  >();
+  let overallKannadaSummary = "";
+  let overallKannadaSpeech = "";
+  let overallEnglishSummary = "";
 
-      const normalizedRows = rows.map((r) => {
-        const med = (r.medicineAndStrength ?? "").trim() || "Needs review";
-        const dose = (r.doseOrPattern ?? "").trim() || "Needs review";
-        const timing = (r.timing ?? "").trim();
-        const freq = (r.frequencyAndDuration ?? "").trim();
-        const instr = (r.printedInstructions ?? "").trim();
-
-        const hasReviewField =
-          Boolean(r.needsReview) ||
-          r.confirmed === false ||
-          isNeedsReviewText(med) ||
-          isNeedsReviewText(dose) ||
-          timing.toLowerCase() === "needs review" ||
-          freq.toLowerCase() === "needs review" ||
-          instr.toLowerCase() === "needs review";
-
-        return {
-          id: r.id,
-          medicineAndStrength: med,
-          doseOrPattern: dose,
-          timing,
-          frequencyAndDuration: freq,
-          printedInstructions: instr,
-          isConfirmed: !hasReviewField,
-          sourceLocation: sanitizeDocumentLocation(r.sourceLocation, false),
-        };
-      });
-
-      const confirmedOnly = normalizedRows
-        .filter((r) => r.isConfirmed)
-        .map(({ sourceLocation: _loc, ...rest }) => rest);
-      const ai = getAiClient();
-
-      let aiRowsMap = new Map<
-        string,
-        {
-          kannadaSummary: string;
-          englishSummary: string;
-          scheduleLabelKn: string;
-          scheduleLabelEn: string;
-        }
-      >();
-      let overallKannadaSummary = "";
-      let overallKannadaSpeech = "";
-      let overallEnglishSummary = "";
-
-      if (confirmedOnly.length > 0) {
-        const response = await generateTextWithFallback(ai, {
-          contents: JSON.stringify({
-            confirmedMedicines: confirmedOnly,
-            unconfirmedCount: normalizedRows.length - confirmedOnly.length,
-          }),
-          systemInstruction: [
-            "You are SwasthyaVaani, a gentle patient communication helper for Kannada-speaking patients.",
-            "Explain ONLY the confirmed, printed medicine instructions provided in JSON.",
-            "STRICT SAFETY RULES:",
-            "1. Keep printed dosage codes (such as '1-0-1', '1-0-0', '0-1-0', '5 ml') visible verbatim in both summaries and schedule labels.",
-            "2. NEVER guess missing timing, food instructions, or durations that were not provided.",
-            "3. NEVER diagnose medical conditions or state what disease a medicine treats.",
-            "4. NEVER recommend changing a medicine, skipping a dose, increasing/decreasing a dose, or checking drug interactions.",
-            "5. Use warm, simple everyday spoken-style Kannada (ಸರಳ ಕನ್ನಡ) for kannadaSummary, scheduleLabelKn, and overallKannadaSummary.",
-            "6. For overallKannadaSpeech, write a natural 3 to 5 sentence spoken summary in pure Kannada script (spell out dosage patterns clearly in Kannada words while keeping the summary faithful to the printed instructions, mention if any lines still need review without reminders, and end by reminding the patient to ask their doctor or pharmacist if they have any questions).",
-          ].join(" "),
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              rows: {
-                type: Type.ARRAY,
-                items: {
-                  type: Type.OBJECT,
-                  properties: {
-                    id: { type: Type.STRING },
-                    kannadaSummary: { type: Type.STRING },
-                    englishSummary: { type: Type.STRING },
-                    scheduleLabelKn: { type: Type.STRING },
-                    scheduleLabelEn: { type: Type.STRING },
-                  },
-                  required: [
-                    "id",
-                    "kannadaSummary",
-                    "englishSummary",
-                    "scheduleLabelKn",
-                    "scheduleLabelEn",
-                  ],
-                },
+  if (confirmedOnly.length > 0) {
+    const parsed = await generateJsonWithFallback<{
+      rows?: Array<{
+        id: string;
+        kannadaSummary: string;
+        englishSummary: string;
+        scheduleLabelKn: string;
+        scheduleLabelEn: string;
+      }>;
+      overallKannadaSummary?: string;
+      overallKannadaSpeech?: string;
+      overallEnglishSummary?: string;
+    }>(ai, {
+      totalBudgetMs,
+      contents: JSON.stringify({
+        confirmedMedicines: confirmedOnly,
+        unconfirmedCount: normalizedRows.length - confirmedOnly.length,
+      }),
+      systemInstruction: [
+        "You are SwasthyaVaani, a gentle patient communication helper for Kannada-speaking patients.",
+        "Explain ONLY the confirmed, printed medicine instructions provided in JSON.",
+        "STRICT SAFETY RULES:",
+        "1. Keep printed dosage codes (such as '1-0-1', '1-0-0', '0-1-0', '5 ml') visible verbatim in both summaries and schedule labels.",
+        "2. NEVER guess missing timing, food instructions, or durations that were not provided.",
+        "3. NEVER diagnose medical conditions or state what disease a medicine treats.",
+        "4. NEVER recommend changing a medicine, skipping a dose, increasing/decreasing a dose, or checking drug interactions.",
+        "5. Use warm, simple everyday spoken-style Kannada (ಸರಳ ಕನ್ನಡ) for kannadaSummary, scheduleLabelKn, and overallKannadaSummary.",
+        "6. For overallKannadaSpeech, write a natural 3 to 5 sentence spoken summary in pure Kannada script (spell out dosage patterns clearly in Kannada words while keeping the summary faithful to the printed instructions, mention if any lines still need review without reminders, and end by reminding the patient to ask their doctor or pharmacist if they have any questions).",
+      ].join(" "),
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          rows: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                id: { type: Type.STRING },
+                kannadaSummary: { type: Type.STRING },
+                englishSummary: { type: Type.STRING },
+                scheduleLabelKn: { type: Type.STRING },
+                scheduleLabelEn: { type: Type.STRING },
               },
-              overallKannadaSummary: { type: Type.STRING },
-              overallKannadaSpeech: { type: Type.STRING },
-              overallEnglishSummary: { type: Type.STRING },
+              required: [
+                "id",
+                "kannadaSummary",
+                "englishSummary",
+                "scheduleLabelKn",
+                "scheduleLabelEn",
+              ],
             },
-            required: [
-              "rows",
-              "overallKannadaSummary",
-              "overallKannadaSpeech",
-              "overallEnglishSummary",
-            ],
           },
-        });
-
-        const parsed = JSON.parse((response.text ?? "{}").trim()) as {
-          rows?: Array<{
-            id: string;
-            kannadaSummary: string;
-            englishSummary: string;
-            scheduleLabelKn: string;
-            scheduleLabelEn: string;
-          }>;
-          overallKannadaSummary?: string;
-          overallKannadaSpeech?: string;
-          overallEnglishSummary?: string;
-        };
+          overallKannadaSummary: { type: Type.STRING },
+          overallKannadaSpeech: { type: Type.STRING },
+          overallEnglishSummary: { type: Type.STRING },
+        },
+        required: [
+          "rows",
+          "overallKannadaSummary",
+          "overallKannadaSpeech",
+          "overallEnglishSummary",
+        ],
+      },
+    });
 
         aiRowsMap = new Map((parsed.rows ?? []).map((item) => [item.id, item]));
         overallKannadaSummary = (parsed.overallKannadaSummary ?? "").trim();
@@ -1263,17 +1318,174 @@ async function startServer() {
           ? "All medicine lines still need review, so no reminders were created yet. Please go back and confirm the printed details."
           : "This explanation uses only your confirmed printed instructions. Please consult your doctor or pharmacist for medical advice.";
 
-      res.json({
-        rows: explainedRows,
-        reminders,
-        skippedForReviewCount,
-        overallKannadaSummary: overallKannadaSummary || fallbackKnSummary,
-        overallKannadaSpeech:
-          overallKannadaSpeech || overallKannadaSummary || fallbackKnSummary,
-        overallEnglishSummary: overallEnglishSummary || fallbackEnSummary,
+  return {
+    rows: explainedRows,
+    reminders,
+    skippedForReviewCount,
+    overallKannadaSummary: overallKannadaSummary || fallbackKnSummary,
+    overallKannadaSpeech:
+      overallKannadaSpeech || overallKannadaSummary || fallbackKnSummary,
+    overallEnglishSummary: overallEnglishSummary || fallbackEnSummary,
+  };
+}
+
+type AiJobKind = "lab_extract" | "lab_explain" | "rx_extract" | "rx_explain";
+
+interface AiJobEntry {
+  status: "pending" | "done" | "error";
+  createdAt: number;
+  result?: unknown;
+  error?: string;
+  errorStatus?: number;
+}
+
+async function startServer() {
+  const app = express();
+  app.use(express.json({ limit: "15mb" }));
+  app.use(express.urlencoded({ extended: false, limit: "64kb" }));
+
+  const aiJobs = new Map<string, AiJobEntry>();
+
+  const pruneOldJobs = () => {
+    const cutoff = Date.now() - 10 * 60 * 1000;
+    for (const [id, entry] of aiJobs.entries()) {
+      if (entry.createdAt < cutoff) {
+        aiJobs.delete(id);
+      }
+    }
+  };
+
+  const formatRouteError = (error: unknown) => {
+    if (error instanceof HttpInputError) {
+      return { status: error.status, message: error.message };
+    }
+    return formatGeminiError(error);
+  };
+
+  // Async background job endpoints so slow upstream model retries never hit HTTP proxy timeouts
+  app.post("/api/jobs/:kind", (req, res) => {
+    pruneOldJobs();
+    const kind = req.params.kind as AiJobKind;
+    const validKinds = new Set<AiJobKind>([
+      "lab_extract",
+      "lab_explain",
+      "rx_extract",
+      "rx_explain",
+    ]);
+    if (!validKinds.has(kind)) {
+      res.status(400).json({ error: "Unsupported job type." });
+      return;
+    }
+
+    const body = req.body as { imageBase64?: string; rows?: unknown[] } | undefined;
+    if (kind === "lab_extract" || kind === "rx_extract") {
+      if (!body?.imageBase64 || typeof body.imageBase64 !== "string") {
+        res.status(400).json({ error: "No document image was provided." });
+        return;
+      }
+    } else if (!Array.isArray(body?.rows) || body.rows.length === 0) {
+      res.status(400).json({ error: "Please include at least one item row." });
+      return;
+    }
+
+    const jobId = crypto.randomUUID();
+    aiJobs.set(jobId, { status: "pending", createdAt: Date.now() });
+
+    const run = () => {
+      switch (kind) {
+        case "lab_extract":
+          return executeLabExtract(req.body, 105000);
+        case "lab_explain":
+          return executeLabExplain(req.body, 105000);
+        case "rx_extract":
+          return executePrescriptionExtract(req.body, 105000);
+        case "rx_explain":
+          return executePrescriptionExplain(req.body, 105000);
+      }
+    };
+
+    void run()
+      .then((result) => {
+        aiJobs.set(jobId, {
+          status: "done",
+          createdAt: Date.now(),
+          result,
+        });
+      })
+      .catch((error) => {
+        const formatted = formatRouteError(error);
+        aiJobs.set(jobId, {
+          status: "error",
+          createdAt: Date.now(),
+          error: formatted.message,
+          errorStatus: formatted.status,
+        });
       });
+
+    res.setHeader("Cache-Control", "no-store");
+    res.status(202).json({ jobId });
+  });
+
+  app.get("/api/jobs/:jobId", (req, res) => {
+    pruneOldJobs();
+    const jobId = (req.params.jobId ?? "").trim();
+    const entry = aiJobs.get(jobId);
+    res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
+    if (!entry) {
+      res.status(404).json({ error: "Job expired or server restarted." });
+      return;
+    }
+    if (entry.status === "pending") {
+      res.json({ status: "pending" });
+      return;
+    }
+    if (entry.status === "done") {
+      res.json({ status: "done", result: entry.result });
+      return;
+    }
+    res.json({
+      status: "error",
+      error: entry.error || "AI request failed.",
+      errorStatus: entry.errorStatus || 500,
+    });
+  });
+
+  // 1. Extract visible test rows from a lab report image (in memory only)
+  app.post("/api/extract", async (req, res) => {
+    try {
+      res.json(await executeLabExtract(req.body, 20000));
     } catch (error) {
-      const formatted = formatGeminiError(error);
+      const formatted = formatRouteError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 2. Compare strictly against printed ranges and explain in simple Kannada + English
+  app.post("/api/explain", async (req, res) => {
+    try {
+      res.json(await executeLabExplain(req.body, 20000));
+    } catch (error) {
+      const formatted = formatRouteError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 3. Extract printed medicine rows from a prescription image (in memory only)
+  app.post("/api/prescription/extract", async (req, res) => {
+    try {
+      res.json(await executePrescriptionExtract(req.body, 20000));
+    } catch (error) {
+      const formatted = formatRouteError(error);
+      res.status(formatted.status).json({ error: formatted.message });
+    }
+  });
+
+  // 4. Explain confirmed prescription instructions in simple Kannada & create reminders ONLY for confirmed rows
+  app.post("/api/prescription/explain", async (req, res) => {
+    try {
+      res.json(await executePrescriptionExplain(req.body, 20000));
+    } catch (error) {
+      const formatted = formatRouteError(error);
       res.status(formatted.status).json({ error: formatted.message });
     }
   });
@@ -1293,40 +1505,108 @@ async function startServer() {
 
       const ai = getTtsAiClient();
       const lang = language === "en" ? "en" : "kn";
+      const now = Date.now();
+      const readyTts = FREE_TTS_MODELS.filter((m) =>
+        isModelAvailable(m.model, now)
+      );
+      const ttsCandidates = readyTts.length > 0 ? readyTts : FREE_TTS_MODELS;
 
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: "gemini-3.8-flash-lite-tts",
-        contents: [
-          {
-            role: "user",
-            parts: [
-              {
-                text: text.trim(),
-                speechMetadata: {
-                  style:
-                    lang === "kn"
-                      ? "Warm, calm, patient-friendly Kannada speaker explaining lab results clearly and gently"
-                      : "Warm, calm, patient-friendly speaker explaining lab results clearly and gently",
+      let base64Audio: string | undefined;
+      let lastTtsError: unknown;
+
+      for (let i = 0; i < ttsCandidates.length; i += 1) {
+        const candidate = ttsCandidates[i];
+        try {
+          const response = await withTimeout(
+            ai.models.generateContent({
+              model: candidate.model,
+              contents: [
+                {
+                  role: "user",
+                  parts: [
+                    candidate.supportsSpeechMetadata
+                      ? {
+                          text: text.trim(),
+                          speechMetadata: {
+                            style:
+                              lang === "kn"
+                                ? "Warm, calm, patient-friendly Kannada speaker explaining lab results clearly and gently"
+                                : "Warm, calm, patient-friendly speaker explaining lab results clearly and gently",
+                          },
+                        }
+                      : {
+                          text: text.trim(),
+                        },
+                  ],
+                },
+              ],
+              config: {
+                responseModalities: ["AUDIO"],
+                speechConfig: {
+                  voiceConfig: {
+                    prebuiltVoiceConfig: { voiceName: "Kore" },
+                  },
                 },
               },
-            ],
-          },
-        ],
-        config: {
-          responseModalities: ["AUDIO"],
-          speechConfig: {
-            voiceConfig: {
-              prebuiltVoiceConfig: { voiceName: "Kore" },
-            },
-          },
-        },
-      }));
+            }),
+            12000
+          );
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+          const inlinePart = response.candidates?.[0]?.content?.parts?.[0]?.inlineData;
+          const audioData = inlinePart?.data;
+          if (audioData) {
+            modelCooldownUntil.delete(candidate.model);
+            const rawBuf = Buffer.from(audioData, "base64");
+            const isAlreadyWav =
+              rawBuf.length >= 12 &&
+              rawBuf.subarray(0, 4).toString("ascii") === "RIFF" &&
+              rawBuf.subarray(8, 12).toString("ascii") === "WAVE";
+
+            if (isAlreadyWav) {
+              base64Audio = audioData;
+            } else {
+              const rateMatch = inlinePart?.mimeType?.match(/rate=(\d+)/i);
+              const chMatch = inlinePart?.mimeType?.match(/channels=(\d+)/i);
+              const sampleRate = rateMatch ? Number(rateMatch[1]) || 24000 : 24000;
+              const numChannels = chMatch ? Number(chMatch[1]) || 1 : 1;
+              const bitsPerSample = 16;
+              const byteRate = (sampleRate * numChannels * bitsPerSample) / 8;
+              const blockAlign = (numChannels * bitsPerSample) / 8;
+
+              const header = Buffer.alloc(44);
+              header.write("RIFF", 0, "ascii");
+              header.writeUInt32LE(36 + rawBuf.length, 4);
+              header.write("WAVE", 8, "ascii");
+              header.write("fmt ", 12, "ascii");
+              header.writeUInt32LE(16, 16);
+              header.writeUInt16LE(1, 20);
+              header.writeUInt16LE(numChannels, 22);
+              header.writeUInt32LE(sampleRate, 24);
+              header.writeUInt32LE(byteRate, 28);
+              header.writeUInt16LE(blockAlign, 32);
+              header.writeUInt16LE(bitsPerSample, 34);
+              header.write("data", 36, "ascii");
+              header.writeUInt32LE(rawBuf.length, 40);
+
+              base64Audio = Buffer.concat([header, rawBuf]).toString("base64");
+            }
+            break;
+          }
+          lastTtsError = new Error("503 UNAVAILABLE: Empty audio response.");
+        } catch (err) {
+          lastTtsError = err;
+          const msg = err instanceof Error ? err.message : String(err);
+          const shouldTryNext = recordModelFailure(candidate.model, msg);
+          if (!shouldTryNext || i === ttsCandidates.length - 1) {
+            throw err;
+          }
+        }
+      }
 
       if (!base64Audio) {
+        if (lastTtsError) {
+          throw lastTtsError;
+        }
         res.status(500).json({
           error: "Could not generate audio right now. Please try again.",
         });

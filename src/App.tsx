@@ -27,7 +27,7 @@ import type {
   PrescriptionFieldKey,
   SavedDocumentHistoryItem,
 } from "./types";
-import { postJson } from "./utils/apiClient";
+import { postAiJob } from "./utils/apiClient";
 import {
   buildSamplePrescriptionExplanation,
   generateSamplePrescriptionImage,
@@ -75,9 +75,9 @@ function optimizeImageForUpload(
   return new Promise((resolve) => {
     const img = new Image();
     img.onload = () => {
-      const maxDim = 1400;
+      const maxDim = 1200;
       const scale = Math.min(1, maxDim / Math.max(img.width, img.height));
-      if (scale === 1 && dataUrl.length < 500_000) {
+      if (scale === 1 && dataUrl.length < 350_000) {
         resolve({ dataUrl, mimeType });
         return;
       }
@@ -93,7 +93,7 @@ function optimizeImageForUpload(
       ctx.fillStyle = "#FFFFFF";
       ctx.fillRect(0, 0, canvas.width, canvas.height);
       ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-      const compressed = canvas.toDataURL("image/jpeg", 0.85);
+      const compressed = canvas.toDataURL("image/jpeg", 0.82);
       resolve({ dataUrl: compressed, mimeType: "image/jpeg" });
     };
     img.onerror = () => resolve({ dataUrl, mimeType });
@@ -244,14 +244,14 @@ export default function App() {
     setReopenedHistoryItem(null);
     setReopenedImageUrl(null);
 
-    try {
+    const executeExtract = async () => {
       if (targetType === "prescription") {
-        const data = await postJson<{
+        const data = await postAiJob<{
           rows?: ExtractedPrescriptionRow[];
           documentNote?: string;
           printedDocumentDate?: string;
           followUp?: ExtractedFollowUp;
-        }>("/api/prescription/extract", {
+        }>("rx_extract", {
           imageBase64: dataUrl,
           mimeType,
         });
@@ -262,12 +262,12 @@ export default function App() {
         setFollowUp(data.followUp ?? null);
         setStep("review");
       } else {
-        const data = await postJson<{
+        const data = await postAiJob<{
           rows?: ExtractedLabRow[];
           documentNote?: string;
           printedDocumentDate?: string;
           followUp?: ExtractedFollowUp;
-        }>("/api/extract", {
+        }>("lab_extract", {
           imageBase64: dataUrl,
           mimeType,
         });
@@ -278,6 +278,10 @@ export default function App() {
         setFollowUp(data.followUp ?? null);
         setStep("review");
       }
+    };
+
+    try {
+      await executeExtract();
     } catch (err) {
       if (activePreset && isServiceBusyOrQuotaError(err)) {
         if (targetType === "prescription") {
@@ -533,8 +537,8 @@ export default function App() {
 
     try {
       if (documentType === "prescription") {
-        const data = await postJson<PrescriptionExplanationResult>(
-          "/api/prescription/explain",
+        const data = await postAiJob<PrescriptionExplanationResult>(
+          "rx_explain",
           {
             rows: prescriptionRows,
           }
@@ -544,7 +548,7 @@ export default function App() {
         setStep("explain");
         window.scrollTo({ top: 0, behavior: "smooth" });
       } else {
-        const data = await postJson<ExplanationResult>("/api/explain", {
+        const data = await postAiJob<ExplanationResult>("lab_explain", {
           rows: extractedRows,
         });
 

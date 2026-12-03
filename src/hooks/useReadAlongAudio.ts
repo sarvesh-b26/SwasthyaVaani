@@ -224,22 +224,97 @@ export function useReadAlongAudio({
         setAudioState("loading");
       }
 
+      const trySpeechFallback = (): boolean => {
+        if (
+          typeof window === "undefined" ||
+          !("speechSynthesis" in window) ||
+          typeof SpeechSynthesisUtterance === "undefined"
+        ) {
+          return false;
+        }
+        const speechText = (
+          lang === "kn" ? segment.knText : segment.enText
+        ).trim();
+        if (!speechText) return false;
+
+        const voices = window.speechSynthesis.getVoices();
+        const langPrefix = lang === "kn" ? "kn" : "en";
+        const matchingVoice = voices.find((v) =>
+          v.lang.toLowerCase().startsWith(langPrefix)
+        );
+        if (!matchingVoice && lang !== "en") {
+          return false;
+        }
+
+        cleanupAudioHardware();
+        playbackEngineRef.current = "speech";
+        const utterance = new SpeechSynthesisUtterance(speechText);
+        utterance.lang = lang === "kn" ? "kn-IN" : "en-IN";
+        if (matchingVoice) {
+          utterance.voice = matchingVoice;
+        }
+        utterance.onend = () => {
+          advanceOrFinish();
+        };
+        utterance.onerror = () => {
+          if (runId !== playbackRunIdRef.current) return;
+          finishPlaybackRun(nextTrackedItemId);
+        };
+        window.speechSynthesis.speak(utterance);
+        setHasPlayed(true);
+        setAudioState("playing");
+        return true;
+      };
+
       try {
         const base64Audio = await fetchSegmentAudio(segment, lang);
         if (runId !== playbackRunIdRef.current) return;
 
         cleanupAudioHardware();
 
-        const binary = atob(base64Audio);
-        const bytes = new Uint8Array(binary.length);
+        const normalizedB64 = base64Audio
+          .replace(/-/g, "+")
+          .replace(/_/g, "/")
+          .replace(/\s+/g, "");
+        const binary = atob(normalizedB64);
+        let bytes = new Uint8Array(binary.length);
         for (let i = 0; i < binary.length; i += 1) {
           bytes[i] = binary.charCodeAt(i);
         }
+
+        // Guard against headerless 24kHz mono 16-bit LE PCM
+        const hasRiff =
+          bytes.length >= 12 &&
+          bytes[0] === 0x52 &&
+          bytes[1] === 0x49 &&
+          bytes[2] === 0x46 &&
+          bytes[3] === 0x46;
+        if (!hasRiff && bytes.length > 0) {
+          const wavBytes = new Uint8Array(44 + bytes.length);
+          const view = new DataView(wavBytes.buffer);
+          wavBytes.set([0x52, 0x49, 0x46, 0x46], 0); // RIFF
+          view.setUint32(4, 36 + bytes.length, true);
+          wavBytes.set([0x57, 0x41, 0x56, 0x45], 8); // WAVE
+          wavBytes.set([0x66, 0x6d, 0x74, 0x20], 12); // fmt 
+          view.setUint32(16, 16, true);
+          view.setUint16(20, 1, true);
+          view.setUint16(22, 1, true);
+          view.setUint32(24, 24000, true);
+          view.setUint32(28, 48000, true);
+          view.setUint16(32, 2, true);
+          view.setUint16(34, 16, true);
+          wavBytes.set([0x64, 0x61, 0x74, 0x61], 36); // data
+          view.setUint32(40, bytes.length, true);
+          wavBytes.set(bytes, 44);
+          bytes = wavBytes;
+        }
+
         const blob = new Blob([bytes], { type: "audio/wav" });
         const url = URL.createObjectURL(blob);
         activeUrlRef.current = url;
 
         const audio = new Audio(url);
+        audio.preload = "auto";
         audioRef.current = audio;
         playbackEngineRef.current = "html";
 
@@ -248,6 +323,7 @@ export function useReadAlongAudio({
         };
         audio.onerror = () => {
           if (runId !== playbackRunIdRef.current) return;
+          if (trySpeechFallback()) return;
           setAudioError("Audio playback failed in this browser.");
           finishPlaybackRun(nextTrackedItemId);
         };
@@ -262,41 +338,8 @@ export function useReadAlongAudio({
       } catch (err) {
         if (runId !== playbackRunIdRef.current) return;
 
-        // Browser SpeechSynthesis fallback for this segment
-        if (
-          typeof window !== "undefined" &&
-          "speechSynthesis" in window &&
-          typeof SpeechSynthesisUtterance !== "undefined"
-        ) {
-          const speechText = (
-            lang === "kn" ? segment.knText : segment.enText
-          ).trim();
-          const voices = window.speechSynthesis.getVoices();
-          const langPrefix = lang === "kn" ? "kn" : "en";
-          const matchingVoice = voices.find((v) =>
-            v.lang.toLowerCase().startsWith(langPrefix)
-          );
-
-          if ((matchingVoice || lang === "en") && speechText) {
-            cleanupAudioHardware();
-            playbackEngineRef.current = "speech";
-            const utterance = new SpeechSynthesisUtterance(speechText);
-            utterance.lang = lang === "kn" ? "kn-IN" : "en-IN";
-            if (matchingVoice) {
-              utterance.voice = matchingVoice;
-            }
-            utterance.onend = () => {
-              advanceOrFinish();
-            };
-            utterance.onerror = () => {
-              if (runId !== playbackRunIdRef.current) return;
-              finishPlaybackRun(nextTrackedItemId);
-            };
-            window.speechSynthesis.speak(utterance);
-            setHasPlayed(true);
-            setAudioState("playing");
-            return;
-          }
+        if (trySpeechFallback()) {
+          return;
         }
 
         setAudioError(
