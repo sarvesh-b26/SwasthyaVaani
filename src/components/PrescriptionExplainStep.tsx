@@ -13,15 +13,42 @@ import {
 } from "lucide-react";
 import type {
   DisplayLanguage,
+  DocumentType,
+  ExtractedFollowUp,
   PrescriptionExplanationResult,
 } from "../types";
 import { postJson } from "../utils/apiClient";
+import { FollowUpReminderCard } from "./FollowUpReminderCard";
+import { SaveHistoryCard } from "./SaveHistoryCard";
 
 interface PrescriptionExplainStepProps {
   explanation: PrescriptionExplanationResult;
   language: DisplayLanguage;
   isSampleMode: boolean;
   isFallbackResult: boolean;
+  followUp: ExtractedFollowUp | null;
+  printedDocumentDate?: string;
+  canSaveOriginalImage: boolean;
+  isReopenedHistoryItem: boolean;
+  reopenedTitle?: string;
+  reopenedUploadedAt?: string;
+  reopenedImageUrl?: string | null;
+  alreadySavedHistoryId: string | null;
+  onSaveFollowUpReminder: (payload: {
+    title: string;
+    sourceInstruction: string;
+    date: string;
+    time: string;
+    sourceDocumentType: DocumentType;
+  }) => void;
+  onSaveToHistory: (options: {
+    title: string;
+    printedDocumentDate: string;
+    saveOriginalImage: boolean;
+  }) => Promise<void> | void;
+  onOpenReminders: () => void;
+  onOpenHistory: () => void;
+  onOpenPrivacy: () => void;
   onBackToReview: () => void;
   onStartOver: () => void;
 }
@@ -31,6 +58,19 @@ export function PrescriptionExplainStep({
   language,
   isSampleMode,
   isFallbackResult,
+  followUp,
+  printedDocumentDate,
+  canSaveOriginalImage,
+  isReopenedHistoryItem,
+  reopenedTitle,
+  reopenedUploadedAt,
+  reopenedImageUrl,
+  alreadySavedHistoryId,
+  onSaveFollowUpReminder,
+  onSaveToHistory,
+  onOpenReminders,
+  onOpenHistory,
+  onOpenPrivacy,
   onBackToReview,
   onStartOver,
 }: PrescriptionExplainStepProps) {
@@ -201,7 +241,9 @@ export function PrescriptionExplainStep({
       <div className="mb-6 flex flex-col sm:flex-row sm:items-end justify-between gap-4">
         <div>
           <p className="text-xs font-medium text-teal-900/70">
-            Step 3 of 3 · Prescription Summary &amp; Confirmed Reminders
+            {isReopenedHistoryItem
+              ? `Saved History Entry${reopenedTitle ? ` · ${reopenedTitle}` : ""}`
+              : "Step 3 of 3 · Prescription Summary & Printed Dose Schedule"}
           </p>
           <h1 className="mt-1 text-xl sm:text-2xl font-bold tracking-tight text-[#0F2426] leading-snug text-balance">
             {isKn
@@ -348,20 +390,27 @@ export function PrescriptionExplainStep({
             </p>
           </div>
 
-          {/* Confirmed Medicine Reminders Schedule */}
+          {/* Confirmed Printed Dose Schedule (Preview Only — never auto-saved as reminders) */}
           <div className="medical-surface rounded-2xl p-5 space-y-4">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2">
-                <Bell className="w-4 h-4 text-[#0B5E58]" aria-hidden="true" />
-                <h3 className="text-base font-semibold text-[#0F2426]">
-                  {isKn
-                    ? "ದೃಢಪಡಿಸಿದ ಜ್ಞಾಪನೆಗಳು · Confirmed Reminders"
-                    : "Confirmed Medicine Reminders"}
-                </h3>
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Bell className="w-4 h-4 text-[#0B5E58]" aria-hidden="true" />
+                  <h3 className="text-base font-semibold text-[#0F2426]">
+                    {isKn
+                      ? "ದೃಢಪಡಿಸಿದ ಔಷಧಿ ವೇಳಾಪಟ್ಟಿ · Printed Schedule"
+                      : "Confirmed Printed Dose Schedule"}
+                  </h3>
+                </div>
+                <span className="text-xs font-medium text-slate-500">
+                  {explanation.reminders.length} confirmed
+                </span>
               </div>
-              <span className="text-xs font-medium text-slate-500">
-                {explanation.reminders.length} active
-              </span>
+              <p className="text-xs text-slate-600 leading-relaxed">
+                {isKn
+                  ? "ಇದು ಕೇವಲ ಚೀಟಿಯಲ್ಲಿ ಮುದ್ರಿತವಾದ ಸಮಯದ ಪಟ್ಟಿ; ಯಾವುದೇ ಔಷಧಿ ಜ್ಞಾಪನೆಗಳನ್ನು ಸ್ವಯಂಚಾಲಿತವಾಗಿ ಉಳಿಸಲಾಗಿಲ್ಲ."
+                  : "Session preview only — no medication reminders are saved automatically."}
+              </p>
             </div>
 
             {explanation.reminders.length > 0 ? (
@@ -390,8 +439,8 @@ export function PrescriptionExplainStep({
             ) : (
               <p className="text-sm text-slate-600">
                 {isKn
-                  ? "ದೃಢಪಡಿಸಿದ ಔಷಧಿ ಸಾಲುಗಳು ಇಲ್ಲದಿರುವುದರಿಂದ ಯಾವುದೇ ಜ್ಞಾಪನೆಗಳನ್ನು ಸೇರಿಸಲಾಗಿಲ್ಲ."
-                  : "No reminders were created because no confirmed medicine lines are ready yet."}
+                  ? "ದೃಢಪಡಿಸಿದ ಔಷಧಿ ಸಾಲುಗಳು ಇಲ್ಲದಿರುವುದರಿಂದ ವೇಳಾಪಟ್ಟಿ ತಯಾರಿಸಲಾಗಿಲ್ಲ."
+                  : "No confirmed medicine lines are ready for the schedule preview yet."}
               </p>
             )}
 
@@ -400,27 +449,60 @@ export function PrescriptionExplainStep({
                 <p className="font-semibold">
                   {explanation.skippedForReviewCount}{" "}
                   {explanation.skippedForReviewCount === 1
-                    ? "medicine excluded from reminders"
-                    : "medicines excluded from reminders"}
+                    ? "medicine excluded from schedule"
+                    : "medicines excluded from schedule"}
                 </p>
                 <p className="leading-relaxed">
                   {isKn
-                    ? "ಪರಿಶೀಲನೆ ಬಾಕಿ ಇರುವ (Needs review) ಸಾಲುಗಳಿಗೆ ನೀವು ಅವುಗಳನ್ನು ದೃಢಪಡಿಸುವವರೆಗೆ ಜ್ಞಾಪನೆಗಳನ್ನು ತಯಾರಿಸಲಾಗಿಲ್ಲ."
-                    : "Lines marked Needs review do not get reminders until you verify and confirm them."}
+                    ? "ಪರಿಶೀಲನೆ ಬಾಕಿ ಇರುವ (Needs review) ಸಾಲುಗಳನ್ನು ನೀವು ದೃಢಪಡಿಸುವವರೆಗೆ ವೇಳಾಪಟ್ಟಿಗೆ ಸೇರಿಸಲಾಗಿಲ್ಲ."
+                    : "Lines marked Needs review are excluded until you verify and confirm them."}
                 </p>
-                <button
-                  type="button"
-                  onClick={() => {
-                    stopAudio();
-                    onBackToReview();
-                  }}
-                  className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100/60 font-semibold text-amber-950 cursor-pointer"
-                >
-                  Edit &amp; Confirm in Step 2
-                </button>
+                {!isReopenedHistoryItem && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      stopAudio();
+                      onBackToReview();
+                    }}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100/60 font-semibold text-amber-950 cursor-pointer"
+                  >
+                    Edit &amp; Confirm in Step 2
+                  </button>
+                )}
               </div>
             )}
           </div>
+
+          {/* Follow-Up Reminder Confirmation Card */}
+          <FollowUpReminderCard
+            language={language}
+            documentType="prescription"
+            followUp={followUp}
+            onSaveReminder={onSaveFollowUpReminder}
+            onOpenReminders={onOpenReminders}
+          />
+
+          {/* Explicit Opt-In Save to History Card */}
+          <SaveHistoryCard
+            language={language}
+            documentType="prescription"
+            defaultTitle={`Prescription · ${new Date().toLocaleDateString(
+              undefined,
+              {
+                month: "short",
+                day: "numeric",
+                year: "numeric",
+              }
+            )}`}
+            initialPrintedDate={printedDocumentDate}
+            canSaveOriginalImage={canSaveOriginalImage}
+            isReopenedHistoryItem={isReopenedHistoryItem}
+            reopenedUploadedAt={reopenedUploadedAt}
+            reopenedImageUrl={reopenedImageUrl}
+            alreadySavedId={alreadySavedHistoryId}
+            onSaveToHistory={onSaveToHistory}
+            onOpenHistory={onOpenHistory}
+          />
 
           {/* Medical Boundary & Privacy Note */}
           <div className="medical-surface rounded-2xl p-4 sm:p-5 space-y-2.5 text-xs sm:text-sm text-slate-700 leading-relaxed">
@@ -440,25 +522,39 @@ export function PrescriptionExplainStep({
                 ? "ಈ ವಿವರಣೆ ನೀವು ದೃಢಪಡಿಸಿದ ಮುದ್ರಿತ ಚೀಟಿಯ ಸೂಚನೆಗಳ ಆಧಾರದ ಮೇಲೆ ಮಾತ್ರ ಇದೆ. ಇದು ರೋಗ ನಿರ್ಣಯ ಮಾಡುವುದಿಲ್ಲ, ಔಷಧಿ ಅಥವಾ ಪ್ರಮಾಣವನ್ನು ಬದಲಾಯಿಸುವುದಿಲ್ಲ, ಮತ್ತು ಔಷಧಿಗಳ ಪರಸ್ಪರ ಪ್ರತಿಕ್ರಿಯೆಗಳನ್ನು ಪರಿಶೀಲಿಸುವುದಿಲ್ಲ."
                 : "This summary uses only your confirmed printed instructions. It does not diagnose conditions, recommend or change medicines or doses, or check for drug interactions. Please ask your doctor or pharmacist if anything is unclear."}
             </p>
-            <p className="text-xs text-slate-500 pt-1 border-t border-slate-100">
-              {isSampleMode
-                ? "Fictional sample prescription only · Not stored in any browser storage or database."
-                : "Not saved in browser storage or database by this app · Sent to Gemini API only for this session."}
-            </p>
+            <div className="text-xs text-slate-500 pt-1 border-t border-slate-100 space-y-1">
+              <p>
+                {isSampleMode
+                  ? "Fictional sample prescription · Sent to Gemini API for explanation/audio unless shown as a fallback. Stored on this device only if you choose Save."
+                  : "Uploaded image and text are sent to the Google Gemini API to read and explain. Nothing is saved on this device unless you choose Save."}
+              </p>
+              <button
+                type="button"
+                onClick={() => {
+                  stopAudio();
+                  onOpenPrivacy();
+                }}
+                className="font-semibold text-[#0B5E58] hover:underline cursor-pointer"
+              >
+                {isKn ? "ಗೌಪ್ಯತೆ ನಿಯಂತ್ರಣಗಳು" : "Privacy & Data Controls"}
+              </button>
+            </div>
           </div>
 
           <div className="flex flex-col sm:flex-row gap-3">
-            <button
-              type="button"
-              onClick={() => {
-                stopAudio();
-                onBackToReview();
-              }}
-              className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-teal-950/15 bg-white/90 hover:bg-white text-sm font-medium text-[#0F2426] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
-            >
-              <ArrowLeft className="w-4 h-4" aria-hidden="true" />
-              <span>Edit Medicines</span>
-            </button>
+            {!isReopenedHistoryItem && (
+              <button
+                type="button"
+                onClick={() => {
+                  stopAudio();
+                  onBackToReview();
+                }}
+                className="flex-1 min-h-[44px] px-4 py-2.5 rounded-xl border border-teal-950/15 bg-white/90 hover:bg-white text-sm font-medium text-[#0F2426] inline-flex items-center justify-center gap-2 cursor-pointer transition-colors"
+              >
+                <ArrowLeft className="w-4 h-4" aria-hidden="true" />
+                <span>Edit Medicines</span>
+              </button>
+            )}
             <button
               type="button"
               onClick={() => {

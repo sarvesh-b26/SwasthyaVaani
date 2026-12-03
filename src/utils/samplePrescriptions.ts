@@ -1,5 +1,6 @@
 import type {
   ExplainedPrescriptionRow,
+  ExtractedFollowUp,
   ExtractedPrescriptionRow,
   PrescriptionExplanationResult,
   PrescriptionFieldKey,
@@ -103,12 +104,39 @@ export function getSamplePrescriptionRows(
       originalExtracted: originalSnapshot,
       needsReview: isUnclear,
       reviewReason: isUnclear
-        ? "Dose pattern and food timing are smudged on this line. Please check the printed prescription before creating reminders."
+        ? "Dose pattern and food timing are smudged on this line. Please check the printed prescription before confirming this schedule."
         : "",
       uncertainFields,
       confirmed: !isUnclear,
     };
   });
+}
+
+export function getSamplePrescriptionFollowUp(
+  preset: PrescriptionSamplePreset
+): ExtractedFollowUp {
+  if (preset === "standard") {
+    return {
+      hasFollowUp: true,
+      sourceInstruction:
+        "Follow-up: Visit clinic with report on 2026-12-10 at 10:30 AM",
+      printedDate: "2026-12-10",
+      printedDateRaw: "2026-12-10",
+      printedTime: "10:30",
+      isUnclear: false,
+      unclearReason: "",
+    };
+  }
+  return {
+    hasFollowUp: true,
+    sourceInstruction: "Follow-up: Return for doctor review (date not stated)",
+    printedDate: "",
+    printedDateRaw: "",
+    printedTime: "",
+    isUnclear: true,
+    unclearReason:
+      "No specific calendar date or time is printed on this sample prescription. Please enter them manually before saving.",
+  };
 }
 
 export function generateSamplePrescriptionImage(
@@ -166,7 +194,7 @@ export function generateSamplePrescriptionImage(
     230
   );
   ctx.font = "18px sans-serif";
-  ctx.fillText("Date: Sample Date", 680, 200);
+  ctx.fillText("Date: 2026-12-03", 680, 200);
   ctx.fillText(
     preset === "standard" ? "Rx ID: RX-DEMO-1" : "Rx ID: RX-DEMO-2",
     680,
@@ -277,18 +305,34 @@ export function generateSamplePrescriptionImage(
     y += rowHeight;
   });
 
+  // Follow-up instruction box on prescription sample
+  ctx.fillStyle = "#F0FDFA";
+  ctx.fillRect(48, 892, canvas.width - 96, 76);
+  ctx.strokeStyle = "#99F6E4";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(48, 892, canvas.width - 96, 76);
+  ctx.fillStyle = "#0F2426";
+  ctx.font = "bold 19px sans-serif";
+  ctx.fillText(
+    preset === "standard"
+      ? "Follow-up: Visit clinic with report on 2026-12-10 at 10:30 AM"
+      : "Follow-up: Return for doctor review (date not stated)",
+    64,
+    937
+  );
+
   // Footer
   ctx.fillStyle = "#64748B";
   ctx.font = "16px sans-serif";
   ctx.fillText(
     "Fictional sample prescription generated locally for SwasthyaVaani demonstration.",
     48,
-    995
+    1005
   );
   ctx.fillText(
     "Do not change doses or stop medicines without consulting your doctor.",
     48,
-    1025
+    1035
   );
 
   return canvas.toDataURL("image/png");

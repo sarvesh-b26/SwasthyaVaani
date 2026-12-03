@@ -5,25 +5,33 @@
 
 import { useState } from "react";
 import { ExplainStep } from "./components/ExplainStep";
+import { HistoryView } from "./components/HistoryView";
 import { PrescriptionExplainStep } from "./components/PrescriptionExplainStep";
 import { PrescriptionReviewStep } from "./components/PrescriptionReviewStep";
+import { PrivacyControlsView } from "./components/PrivacyControlsView";
+import { RemindersView } from "./components/RemindersView";
 import { ReviewStep } from "./components/ReviewStep";
 import { StepHeader } from "./components/StepHeader";
 import { UploadStep } from "./components/UploadStep";
 import type {
+  AppView,
   DemoStep,
   DisplayLanguage,
   DocumentType,
   ExplanationResult,
+  ExtractedFollowUp,
   ExtractedLabRow,
   ExtractedPrescriptionRow,
+  FollowUpReminder,
   PrescriptionExplanationResult,
   PrescriptionFieldKey,
+  SavedDocumentHistoryItem,
 } from "./types";
 import { postJson } from "./utils/apiClient";
 import {
   buildSamplePrescriptionExplanation,
   generateSamplePrescriptionImage,
+  getSamplePrescriptionFollowUp,
   getSamplePrescriptionRows,
   type PrescriptionSamplePreset,
 } from "./utils/samplePrescriptions";
@@ -31,8 +39,19 @@ import {
   buildSampleExplanation,
   generateSampleReportImage,
   getSampleExtractedRows,
+  getSampleFollowUp,
   type SamplePreset,
 } from "./utils/sampleReports";
+import {
+  deleteAllSavedData,
+  deleteDocumentImage,
+  loadDocumentImage,
+  loadHistory,
+  loadReminders,
+  saveDocumentImage,
+  saveHistory,
+  saveReminders,
+} from "./utils/storage";
 
 function fileToDataUrl(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -108,6 +127,7 @@ function isServiceBusyOrQuotaError(err: unknown): boolean {
 }
 
 export default function App() {
+  const [appView, setAppView] = useState<AppView>("flow");
   const [documentType, setDocumentType] = useState<DocumentType>("lab_report");
   const [step, setStep] = useState<DemoStep>("upload");
   const [imageDataUrl, setImageDataUrl] = useState<string | null>(null);
@@ -118,6 +138,10 @@ export default function App() {
   const [samplePreset, setSamplePreset] = useState<SamplePreset | null>(null);
   const [isFallbackExtract, setIsFallbackExtract] = useState(false);
   const [isFallbackExplain, setIsFallbackExplain] = useState(false);
+
+  // Follow-up & document date extracted from current document
+  const [printedDocumentDate, setPrintedDocumentDate] = useState<string>("");
+  const [followUp, setFollowUp] = useState<ExtractedFollowUp | null>(null);
 
   // Lab report state
   const [extractedRows, setExtractedRows] = useState<ExtractedLabRow[]>([]);
@@ -139,12 +163,28 @@ export default function App() {
   const [isExplaining, setIsExplaining] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
+  // Persisted on-device user data (only saved when user explicitly chooses)
+  const [reminders, setReminders] = useState<FollowUpReminder[]>(() =>
+    loadReminders()
+  );
+  const [historyItems, setHistoryItems] = useState<SavedDocumentHistoryItem[]>(
+    () => loadHistory()
+  );
+  const [savedHistoryIdForSession, setSavedHistoryIdForSession] = useState<
+    string | null
+  >(null);
+  const [reopenedHistoryItem, setReopenedHistoryItem] =
+    useState<SavedDocumentHistoryItem | null>(null);
+  const [reopenedImageUrl, setReopenedImageUrl] = useState<string | null>(null);
+
   const resetSessionData = () => {
     setImageDataUrl(null);
     setLastUploadPayload(null);
     setSamplePreset(null);
     setIsFallbackExtract(false);
     setIsFallbackExplain(false);
+    setPrintedDocumentDate("");
+    setFollowUp(null);
     setExtractedRows([]);
     setExplanation(null);
     setPrescriptionRows([]);
@@ -153,6 +193,9 @@ export default function App() {
     setErrorMessage(null);
     setIsExtracting(false);
     setIsExplaining(false);
+    setSavedHistoryIdForSession(null);
+    setReopenedHistoryItem(null);
+    setReopenedImageUrl(null);
   };
 
   const handleChangeDocumentType = (nextType: DocumentType) => {
@@ -168,6 +211,7 @@ export default function App() {
     activePreset: SamplePreset | null,
     targetType: DocumentType
   ) => {
+    setAppView("flow");
     setStep("upload");
     setSamplePreset(activePreset);
     setIsFallbackExtract(false);
@@ -175,16 +219,23 @@ export default function App() {
     setImageDataUrl(dataUrl);
     setLastUploadPayload(activePreset ? null : { dataUrl, mimeType });
     setDocumentNote(null);
+    setPrintedDocumentDate("");
+    setFollowUp(null);
     setErrorMessage(null);
     setIsExtracting(true);
     setExplanation(null);
     setPrescriptionExplanation(null);
+    setSavedHistoryIdForSession(null);
+    setReopenedHistoryItem(null);
+    setReopenedImageUrl(null);
 
     try {
       if (targetType === "prescription") {
         const data = await postJson<{
           rows?: ExtractedPrescriptionRow[];
           documentNote?: string;
+          printedDocumentDate?: string;
+          followUp?: ExtractedFollowUp;
         }>("/api/prescription/extract", {
           imageBase64: dataUrl,
           mimeType,
@@ -192,11 +243,15 @@ export default function App() {
 
         setPrescriptionRows(data.rows ?? []);
         setDocumentNote(data.documentNote || null);
+        setPrintedDocumentDate(data.printedDocumentDate || "");
+        setFollowUp(data.followUp ?? null);
         setStep("review");
       } else {
         const data = await postJson<{
           rows?: ExtractedLabRow[];
           documentNote?: string;
+          printedDocumentDate?: string;
+          followUp?: ExtractedFollowUp;
         }>("/api/extract", {
           imageBase64: dataUrl,
           mimeType,
@@ -204,6 +259,8 @@ export default function App() {
 
         setExtractedRows(data.rows ?? []);
         setDocumentNote(data.documentNote || null);
+        setPrintedDocumentDate(data.printedDocumentDate || "");
+        setFollowUp(data.followUp ?? null);
         setStep("review");
       }
     } catch (err) {
@@ -212,9 +269,12 @@ export default function App() {
           const rxPreset: PrescriptionSamplePreset =
             activePreset === "standard" ? "standard" : "unclear";
           setPrescriptionRows(getSamplePrescriptionRows(rxPreset));
+          setFollowUp(getSamplePrescriptionFollowUp(rxPreset));
         } else {
           setExtractedRows(getSampleExtractedRows(activePreset));
+          setFollowUp(getSampleFollowUp(activePreset));
         }
+        setPrintedDocumentDate("2026-12-03");
         setIsFallbackExtract(true);
         setStep("review");
       } else {
@@ -389,7 +449,7 @@ export default function App() {
         uncertainFields: ["medicineAndStrength", "doseOrPattern"],
         needsReview: true,
         reviewReason:
-          "Added manually. Enter at least medicine name and dose pattern to confirm for reminders.",
+          "Added manually. Enter at least medicine name and dose pattern to confirm for schedule.",
         confirmed: false,
       },
     ]);
@@ -403,6 +463,7 @@ export default function App() {
     setErrorMessage(null);
     setIsFallbackExplain(false);
     setIsExplaining(true);
+    setSavedHistoryIdForSession(null);
 
     try {
       if (documentType === "prescription") {
@@ -450,29 +511,225 @@ export default function App() {
   };
 
   const handleReset = () => {
+    setAppView("flow");
     setStep("upload");
     resetSessionData();
     window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
+  // Follow-Up Reminder Handlers (only created/saved when user explicitly confirms)
+  const handleCreateFollowUpReminder = (payload: {
+    title: string;
+    sourceInstruction: string;
+    date: string;
+    time: string;
+    sourceDocumentType?: DocumentType;
+  }) => {
+    const now = new Date().toISOString();
+    const newItem: FollowUpReminder = {
+      id: `rem-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      title: payload.title,
+      sourceInstruction: payload.sourceInstruction,
+      date: payload.date,
+      time: payload.time,
+      status: "active",
+      sourceDocumentId:
+        reopenedHistoryItem?.id ?? savedHistoryIdForSession ?? undefined,
+      sourceDocumentType: payload.sourceDocumentType,
+      sourceDocumentTitle: reopenedHistoryItem?.title,
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    setReminders((prev) => {
+      const next = [newItem, ...prev];
+      saveReminders(next);
+      return next;
+    });
+  };
+
+  const handleUpdateReminder = (
+    id: string,
+    updates: { title: string; date: string; time: string }
+  ) => {
+    const now = new Date().toISOString();
+    setReminders((prev) => {
+      const next = prev.map((r) =>
+        r.id === id ? { ...r, ...updates, updatedAt: now } : r
+      );
+      saveReminders(next);
+      return next;
+    });
+  };
+
+  const handleToggleDismissReminder = (id: string) => {
+    const now = new Date().toISOString();
+    setReminders((prev) => {
+      const next = prev.map((r) =>
+        r.id === id
+          ? {
+              ...r,
+              status:
+                r.status === "active"
+                  ? ("dismissed" as const)
+                  : ("active" as const),
+              updatedAt: now,
+            }
+          : r
+      );
+      saveReminders(next);
+      return next;
+    });
+  };
+
+  const handleDeleteReminder = (id: string) => {
+    setReminders((prev) => {
+      const next = prev.filter((r) => r.id !== id);
+      saveReminders(next);
+      return next;
+    });
+  };
+
+  // Document History Handlers (explicit opt-in; original image only saved if user checked opt-in)
+  const handleSaveToHistory = async (options: {
+    title: string;
+    printedDocumentDate: string;
+    saveOriginalImage: boolean;
+  }) => {
+    const id = `doc-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    let imageSaved = false;
+    if (options.saveOriginalImage && imageDataUrl) {
+      imageSaved = await saveDocumentImage(id, imageDataUrl);
+    }
+
+    const entry: SavedDocumentHistoryItem = {
+      id,
+      documentType,
+      title: options.title,
+      uploadedAt: new Date().toISOString(),
+      printedDocumentDate: options.printedDocumentDate || undefined,
+      isSample: samplePreset !== null,
+      hasSavedImage: imageSaved,
+      documentNote,
+      followUp,
+      ...(documentType === "lab_report"
+        ? {
+            labRows: extractedRows,
+            labExplanation: explanation ?? undefined,
+          }
+        : {
+            prescriptionRows,
+            prescriptionExplanation: prescriptionExplanation ?? undefined,
+          }),
+    };
+
+    setHistoryItems((prev) => {
+      const next = [entry, ...prev];
+      saveHistory(next);
+      return next;
+    });
+    setSavedHistoryIdForSession(id);
+  };
+
+  const handleReopenHistoryItem = async (item: SavedDocumentHistoryItem) => {
+    resetSessionData();
+    setDocumentType(item.documentType);
+    setReopenedHistoryItem(item);
+    setPrintedDocumentDate(item.printedDocumentDate || "");
+    setFollowUp(item.followUp ?? null);
+    setSamplePreset(item.isSample ? "standard" : null);
+
+    if (item.documentType === "lab_report") {
+      setExtractedRows(item.labRows ?? []);
+      setExplanation(item.labExplanation ?? null);
+    } else {
+      setPrescriptionRows(item.prescriptionRows ?? []);
+      setPrescriptionExplanation(item.prescriptionExplanation ?? null);
+    }
+
+    if (item.hasSavedImage) {
+      const loadedImg = await loadDocumentImage(item.id);
+      setReopenedImageUrl(loadedImg);
+    }
+
+    setAppView("flow");
+    setStep("explain");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const handleDeleteHistoryItem = (id: string) => {
+    void deleteDocumentImage(id);
+    setHistoryItems((prev) => {
+      const next = prev.filter((item) => item.id !== id);
+      saveHistory(next);
+      return next;
+    });
+    if (savedHistoryIdForSession === id) {
+      setSavedHistoryIdForSession(null);
+    }
+    if (reopenedHistoryItem?.id === id) {
+      setReopenedHistoryItem(null);
+      setReopenedImageUrl(null);
+    }
+  };
+
+  const handleDeleteSavedImageOnly = async (historyId: string) => {
+    await deleteDocumentImage(historyId);
+    setHistoryItems((prev) => {
+      const next = prev.map((item) =>
+        item.id === historyId ? { ...item, hasSavedImage: false } : item
+      );
+      saveHistory(next);
+      return next;
+    });
+    if (reopenedHistoryItem?.id === historyId) {
+      setReopenedImageUrl(null);
+    }
+  };
+
+  const handleDeleteAllSavedData = async () => {
+    await deleteAllSavedData();
+    setReminders([]);
+    setHistoryItems([]);
+    setSavedHistoryIdForSession(null);
+    setReopenedImageUrl(null);
+    if (reopenedHistoryItem) {
+      resetSessionData();
+      setStep("upload");
+    }
+  };
+
   const canNavigateReview =
-    documentType === "prescription"
+    !reopenedHistoryItem &&
+    (documentType === "prescription"
       ? prescriptionRows.length > 0 || imageDataUrl !== null
-      : extractedRows.length > 0 || imageDataUrl !== null;
+      : extractedRows.length > 0 || imageDataUrl !== null);
 
   const canNavigateExplain =
     documentType === "prescription"
       ? prescriptionExplanation !== null
       : explanation !== null;
 
+  const activeReminderCount = reminders.filter(
+    (r) => r.status === "active"
+  ).length;
+
   return (
     <div id="top" className="min-h-dvh flex flex-col text-[#0F2426]">
       <StepHeader
+        appView={appView}
         currentStep={step}
         language={language}
         canNavigateReview={canNavigateReview}
         canNavigateExplain={canNavigateExplain}
+        activeReminderCount={activeReminderCount}
+        historyCount={historyItems.length}
+        onChangeView={(view) => {
+          setAppView(view);
+          window.scrollTo({ top: 0, behavior: "smooth" });
+        }}
         onNavigate={(target) => {
+          setAppView("flow");
           setErrorMessage(null);
           setStep(target);
         }}
@@ -482,7 +739,49 @@ export default function App() {
       />
 
       <main className="flex-1">
-        {step === "upload" && (
+        {appView === "reminders" && (
+          <RemindersView
+            language={language}
+            reminders={reminders}
+            onCreateReminder={(payload) =>
+              handleCreateFollowUpReminder({ ...payload })
+            }
+            onUpdateReminder={handleUpdateReminder}
+            onToggleDismissReminder={handleToggleDismissReminder}
+            onDeleteReminder={handleDeleteReminder}
+            onBackToAnalyze={() => {
+              setAppView("flow");
+              setStep("upload");
+            }}
+          />
+        )}
+
+        {appView === "history" && (
+          <HistoryView
+            language={language}
+            historyItems={historyItems}
+            onReopenItem={handleReopenHistoryItem}
+            onDeleteItem={handleDeleteHistoryItem}
+            onGoToUpload={() => {
+              setAppView("flow");
+              setStep("upload");
+            }}
+          />
+        )}
+
+        {appView === "privacy" && (
+          <PrivacyControlsView
+            language={language}
+            historyItems={historyItems}
+            reminders={reminders}
+            onDeleteHistoryItem={handleDeleteHistoryItem}
+            onDeleteSavedImageOnly={handleDeleteSavedImageOnly}
+            onDeleteReminder={handleDeleteReminder}
+            onDeleteAllData={handleDeleteAllSavedData}
+          />
+        )}
+
+        {appView === "flow" && step === "upload" && (
           <UploadStep
             documentType={documentType}
             language={language}
@@ -494,53 +793,59 @@ export default function App() {
             onSelectFile={handleSelectFile}
             onRetryUpload={handleRetryUpload}
             onSelectSample={handleSelectSample}
+            onOpenPrivacy={() => setAppView("privacy")}
           />
         )}
 
-        {step === "review" && documentType === "lab_report" && (
-          <ReviewStep
-            language={language}
-            imageDataUrl={imageDataUrl}
-            rows={extractedRows}
-            documentNote={documentNote}
-            isFallbackResult={isFallbackExtract}
-            isExplaining={isExplaining}
-            errorMessage={errorMessage}
-            onUpdateRow={handleUpdateRow}
-            onAddRow={handleAddRow}
-            onDeleteRow={handleDeleteRow}
-            onBack={() => {
-              setErrorMessage(null);
-              setStep("upload");
-            }}
-            onTrySample={() => handleSelectSample("standard")}
-            onContinue={handleContinueToExplain}
-          />
-        )}
+        {appView === "flow" &&
+          step === "review" &&
+          documentType === "lab_report" && (
+            <ReviewStep
+              language={language}
+              imageDataUrl={imageDataUrl}
+              rows={extractedRows}
+              documentNote={documentNote}
+              isFallbackResult={isFallbackExtract}
+              isExplaining={isExplaining}
+              errorMessage={errorMessage}
+              onUpdateRow={handleUpdateRow}
+              onAddRow={handleAddRow}
+              onDeleteRow={handleDeleteRow}
+              onBack={() => {
+                setErrorMessage(null);
+                setStep("upload");
+              }}
+              onTrySample={() => handleSelectSample("standard")}
+              onContinue={handleContinueToExplain}
+            />
+          )}
 
-        {step === "review" && documentType === "prescription" && (
-          <PrescriptionReviewStep
-            language={language}
-            imageDataUrl={imageDataUrl}
-            rows={prescriptionRows}
-            documentNote={documentNote}
-            isFallbackResult={isFallbackExtract}
-            isExplaining={isExplaining}
-            errorMessage={errorMessage}
-            onUpdateRow={handleUpdatePrescriptionRow}
-            onToggleConfirmRow={handleToggleConfirmPrescriptionRow}
-            onAddRow={handleAddPrescriptionRow}
-            onDeleteRow={handleDeletePrescriptionRow}
-            onBack={() => {
-              setErrorMessage(null);
-              setStep("upload");
-            }}
-            onTrySample={() => handleSelectSample("standard")}
-            onContinue={handleContinueToExplain}
-          />
-        )}
+        {appView === "flow" &&
+          step === "review" &&
+          documentType === "prescription" && (
+            <PrescriptionReviewStep
+              language={language}
+              imageDataUrl={imageDataUrl}
+              rows={prescriptionRows}
+              documentNote={documentNote}
+              isFallbackResult={isFallbackExtract}
+              isExplaining={isExplaining}
+              errorMessage={errorMessage}
+              onUpdateRow={handleUpdatePrescriptionRow}
+              onToggleConfirmRow={handleToggleConfirmPrescriptionRow}
+              onAddRow={handleAddPrescriptionRow}
+              onDeleteRow={handleDeletePrescriptionRow}
+              onBack={() => {
+                setErrorMessage(null);
+                setStep("upload");
+              }}
+              onTrySample={() => handleSelectSample("standard")}
+              onContinue={handleContinueToExplain}
+            />
+          )}
 
-        {step === "explain" &&
+        {appView === "flow" &&
+          step === "explain" &&
           documentType === "lab_report" &&
           explanation && (
             <ExplainStep
@@ -548,12 +853,26 @@ export default function App() {
               language={language}
               isSampleMode={samplePreset !== null}
               isFallbackResult={isFallbackExplain}
+              followUp={followUp}
+              printedDocumentDate={printedDocumentDate}
+              canSaveOriginalImage={imageDataUrl !== null}
+              isReopenedHistoryItem={reopenedHistoryItem !== null}
+              reopenedTitle={reopenedHistoryItem?.title}
+              reopenedUploadedAt={reopenedHistoryItem?.uploadedAt}
+              reopenedImageUrl={reopenedImageUrl}
+              alreadySavedHistoryId={savedHistoryIdForSession}
+              onSaveFollowUpReminder={handleCreateFollowUpReminder}
+              onSaveToHistory={handleSaveToHistory}
+              onOpenReminders={() => setAppView("reminders")}
+              onOpenHistory={() => setAppView("history")}
+              onOpenPrivacy={() => setAppView("privacy")}
               onBackToReview={() => setStep("review")}
               onStartOver={handleReset}
             />
           )}
 
-        {step === "explain" &&
+        {appView === "flow" &&
+          step === "explain" &&
           documentType === "prescription" &&
           prescriptionExplanation && (
             <PrescriptionExplainStep
@@ -561,6 +880,19 @@ export default function App() {
               language={language}
               isSampleMode={samplePreset !== null}
               isFallbackResult={isFallbackExplain}
+              followUp={followUp}
+              printedDocumentDate={printedDocumentDate}
+              canSaveOriginalImage={imageDataUrl !== null}
+              isReopenedHistoryItem={reopenedHistoryItem !== null}
+              reopenedTitle={reopenedHistoryItem?.title}
+              reopenedUploadedAt={reopenedHistoryItem?.uploadedAt}
+              reopenedImageUrl={reopenedImageUrl}
+              alreadySavedHistoryId={savedHistoryIdForSession}
+              onSaveFollowUpReminder={handleCreateFollowUpReminder}
+              onSaveToHistory={handleSaveToHistory}
+              onOpenReminders={() => setAppView("reminders")}
+              onOpenHistory={() => setAppView("history")}
+              onOpenPrivacy={() => setAppView("privacy")}
               onBackToReview={() => setStep("review")}
               onStartOver={handleReset}
             />

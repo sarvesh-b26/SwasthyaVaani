@@ -1,5 +1,7 @@
 export type DemoStep = "upload" | "review" | "explain";
 
+export type AppView = "flow" | "reminders" | "history" | "privacy";
+
 export type DocumentType = "lab_report" | "prescription";
 
 export type DisplayLanguage = "kn" | "en";
@@ -10,6 +12,16 @@ export type ComparisonStatus =
   | "below_range"
   | "above_range"
   | "needs_review";
+
+export interface ExtractedFollowUp {
+  hasFollowUp: boolean;
+  sourceInstruction: string;
+  printedDate: string; // YYYY-MM-DD only if unambiguously printed, else ""
+  printedDateRaw: string; // Exact date snippet as written, else ""
+  printedTime: string; // HH:MM (24h) only if unambiguously printed, else ""
+  isUnclear: boolean;
+  unclearReason: string;
+}
 
 export interface ExtractedLabRow {
   id: string;
@@ -98,4 +110,34 @@ export interface PrescriptionExplanationResult {
   overallKannadaSummary: string;
   overallKannadaSpeech: string;
   overallEnglishSummary: string;
+}
+
+export interface FollowUpReminder {
+  id: string;
+  title: string;
+  sourceInstruction: string;
+  date: string; // YYYY-MM-DD confirmed by user
+  time: string; // HH:MM confirmed by user
+  status: "active" | "dismissed";
+  sourceDocumentId?: string;
+  sourceDocumentType?: DocumentType;
+  sourceDocumentTitle?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SavedDocumentHistoryItem {
+  id: string;
+  documentType: DocumentType;
+  title: string;
+  uploadedAt: string; // ISO timestamp of when document was processed/uploaded
+  printedDocumentDate?: string; // Printed date on report/prescription if provided/confirmed
+  isSample: boolean;
+  hasSavedImage: boolean;
+  documentNote?: string | null;
+  followUp?: ExtractedFollowUp | null;
+  labRows?: ExtractedLabRow[];
+  labExplanation?: ExplanationResult;
+  prescriptionRows?: ExtractedPrescriptionRow[];
+  prescriptionExplanation?: PrescriptionExplanationResult;
 }

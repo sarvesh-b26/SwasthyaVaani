@@ -23,6 +23,7 @@ interface UploadStepProps {
   onSelectFile: (file: File) => void;
   onRetryUpload: () => void;
   onSelectSample: (preset: SamplePreset) => void;
+  onOpenPrivacy: () => void;
 }
 
 export function UploadStep({
@@ -36,6 +37,7 @@ export function UploadStep({
   onSelectFile,
   onRetryUpload,
   onSelectSample,
+  onOpenPrivacy,
 }: UploadStepProps) {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [isDragging, setIsDragging] = useState(false);
@@ -142,11 +144,22 @@ export function UploadStep({
               className="w-4 h-4 text-[#0B5E58] shrink-0 mt-0.5"
               aria-hidden="true"
             />
-            <p>
-              {isPrescription
-                ? "Privacy note: Sample prescriptions use fictional data locally. This app does not store uploaded prescriptions in any browser storage or database; uploaded images are sent to the Gemini API only to read and explain your prescription during this session."
-                : "Privacy note: Sample reports use synthetic data locally. This app does not store uploaded reports in any browser storage or database; uploaded images are sent to the Gemini API only to read and explain your report during this session."}
-            </p>
+            <div className="space-y-1">
+              <p>
+                {isPrescription
+                  ? "Privacy note: Sample prescriptions use fictional data. Nothing is saved automatically. Uploaded images are sent to the Google Gemini API only to read and explain your prescription. History, reminders, or images are stored locally in this browser only if you explicitly choose to save them."
+                  : "Privacy note: Sample reports use synthetic data. Nothing is saved automatically. Uploaded images are sent to the Google Gemini API only to read and explain your report. History, reminders, or images are stored locally in this browser only if you explicitly choose to save them."}
+              </p>
+              <button
+                type="button"
+                onClick={onOpenPrivacy}
+                className="font-semibold text-[#0B5E58] hover:underline cursor-pointer"
+              >
+                {isKn
+                  ? "ಗೌಪ್ಯತೆ ಮತ್ತು ಡೇಟಾ ನಿಯಂತ್ರಣಗಳನ್ನು ತೆರೆಯಿರಿ"
+                  : "View Privacy & Data Controls"}
+              </button>
+            </div>
           </div>
         </div>
 

@@ -2,6 +2,7 @@ import type {
   ComparisonStatus,
   ExplainedLabRow,
   ExplanationResult,
+  ExtractedFollowUp,
   ExtractedLabRow,
 } from "../types";
 
@@ -89,6 +90,31 @@ export function getSampleExtractedRows(
   }));
 }
 
+export function getSampleFollowUp(preset: SamplePreset): ExtractedFollowUp {
+  if (preset === "standard") {
+    return {
+      hasFollowUp: true,
+      sourceInstruction:
+        "Follow-up: Repeat Hemoglobin & Fasting Glucose check on 2026-12-18 at 10:00 AM",
+      printedDate: "2026-12-18",
+      printedDateRaw: "2026-12-18",
+      printedTime: "10:00",
+      isUnclear: false,
+      unclearReason: "",
+    };
+  }
+  return {
+    hasFollowUp: true,
+    sourceInstruction: "Follow-up: Review after [smudged] weeks (date unclear)",
+    printedDate: "",
+    printedDateRaw: "",
+    printedTime: "",
+    isUnclear: true,
+    unclearReason:
+      "The follow-up date and time are unclear on the sample report. Please enter them manually before saving.",
+  };
+}
+
 export function generateSampleReportImage(preset: SamplePreset): string {
   const canvas = document.createElement("canvas");
   canvas.width = 960;
@@ -142,7 +168,7 @@ export function generateSampleReportImage(preset: SamplePreset): string {
     226
   );
   ctx.font = "18px sans-serif";
-  ctx.fillText("Date: Sample Date", 620, 194);
+  ctx.fillText("Date: 2026-12-03", 620, 194);
   ctx.fillText(
     preset === "standard" ? "Sample ID: DEMO-101" : "Sample ID: DEMO-102",
     620,
@@ -220,6 +246,22 @@ export function generateSampleReportImage(preset: SamplePreset): string {
 
     y += rowHeight;
   });
+
+  // Printed follow-up box on sample report
+  ctx.fillStyle = "#F0FDFA";
+  ctx.fillRect(48, 845, canvas.width - 96, 86);
+  ctx.strokeStyle = "#99F6E4";
+  ctx.lineWidth = 1.5;
+  ctx.strokeRect(48, 845, canvas.width - 96, 86);
+  ctx.fillStyle = "#0F2426";
+  ctx.font = "bold 19px sans-serif";
+  ctx.fillText(
+    preset === "standard"
+      ? "Follow-up: Repeat Hemoglobin & Fasting Glucose check on 2026-12-18 at 10:00 AM"
+      : "Follow-up: Review after [smudged] weeks (date unclear)",
+    68,
+    895
+  );
 
   // Footer note on sample report
   ctx.fillStyle = "#64748B";

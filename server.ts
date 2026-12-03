@@ -84,6 +84,83 @@ function isNeedsReviewText(val: string | undefined): boolean {
   );
 }
 
+interface RawFollowUpInput {
+  hasFollowUp?: boolean;
+  sourceInstruction?: string;
+  printedDate?: string;
+  printedDateRaw?: string;
+  printedTime?: string;
+  isUnclear?: boolean;
+  unclearReason?: string;
+}
+
+function isValidIsoDate(val: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(val)) return false;
+  const parsed = new Date(`${val}T00:00:00Z`);
+  return !Number.isNaN(parsed.getTime()) && parsed.toISOString().startsWith(val);
+}
+
+function isValidTime24(val: string): boolean {
+  if (!/^\d{2}:\d{2}$/.test(val)) return false;
+  const [h, m] = val.split(":").map(Number);
+  return h >= 0 && h <= 23 && m >= 0 && m <= 59;
+}
+
+function normalizeFollowUp(raw?: RawFollowUpInput) {
+  const sourceInstruction = (raw?.sourceInstruction ?? "").trim();
+  const printedDateRaw = (raw?.printedDateRaw ?? "").trim();
+  const rawIsoDate = (raw?.printedDate ?? "").trim();
+  const rawTime = (raw?.printedTime ?? "").trim();
+
+  const printedDate = isValidIsoDate(rawIsoDate) ? rawIsoDate : "";
+  const printedTime = isValidTime24(rawTime) ? rawTime : "";
+  const hasFollowUp = Boolean(
+    raw?.hasFollowUp || sourceInstruction || printedDate || printedDateRaw
+  );
+
+  if (!hasFollowUp) {
+    return {
+      hasFollowUp: false,
+      sourceInstruction: "",
+      printedDate: "",
+      printedDateRaw: "",
+      printedTime: "",
+      isUnclear: false,
+      unclearReason: "",
+    };
+  }
+
+  const missingDateOrTime = !printedDate || !printedTime;
+  const isUnclear = Boolean(raw?.isUnclear || missingDateOrTime || !sourceInstruction);
+
+  let unclearReason = (raw?.unclearReason ?? "").trim();
+  if (isUnclear && !unclearReason) {
+    if (!printedDate && !printedTime) {
+      unclearReason =
+        "The exact calendar date and time are not clearly printed. Please enter them manually before saving.";
+    } else if (!printedDate) {
+      unclearReason =
+        "No exact calendar date is printed on the document. Please enter the date manually.";
+    } else if (!printedTime) {
+      unclearReason =
+        "No time is printed on the document. Please enter a time manually.";
+    } else {
+      unclearReason =
+        "The follow-up instruction was unclear. Please confirm the wording, date, and time.";
+    }
+  }
+
+  return {
+    hasFollowUp: true,
+    sourceInstruction,
+    printedDate,
+    printedDateRaw,
+    printedTime,
+    isUnclear,
+    unclearReason,
+  };
+}
+
 async function withRetry<T>(fn: () => Promise<T>, maxAttempts = 2): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
@@ -301,7 +378,7 @@ async function startServer() {
               },
             },
             {
-              text: "Read this lab report image and extract ONLY the visible lab test rows (test name, observed value, unit, and printed reference range). Follow the safety rules strictly.",
+              text: "Read this lab report image and extract ONLY the visible lab test rows (test name, observed value, unit, and printed reference range), plus any clearly printed report date and follow-up instruction if present. Follow the safety rules strictly.",
             },
           ],
         },
@@ -313,6 +390,8 @@ async function startServer() {
           "If a test value or reference range is unreadable, blurry, smudged, cut off, or missing, set that field to exact text 'Needs review', set needsReview to true, and give a short plain reason in reviewReason (e.g. 'Value is smudged' or 'Reference range not visible').",
           "If a test has no unit printed and clearly requires none (or none is visible), leave unit as '' unless the unit text itself is smudged/unreadable, in which case set unit to 'Needs review'.",
           "Ignore patient names, lab headers, doctor signatures, prescriptions, and medicine lists.",
+          "For printedDocumentDate: extract the report date ONLY if an exact calendar date is clearly printed (formatted YYYY-MM-DD), otherwise ''.",
+          "For followUp: ONLY if a follow-up visit, repeat test date, or review instruction is visibly written on the report, set hasFollowUp true and copy the exact text into sourceInstruction. Put an ISO date YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate or guess dates from phrases like 'after 2 weeks'), put the raw date text in printedDateRaw, put 24h HH:MM in printedTime ONLY if a clock time is explicitly printed (NEVER invent a default time). If the date, time, or instruction is missing, relative, or smudged, set isUnclear true with a brief unclearReason. If no follow-up instruction appears on the report, set hasFollowUp false and all followUp strings to ''.",
           "If the image is a doctor's prescription, consultation note, bill, or non-lab document with NO lab test table/results, return an empty rows array, set reportReadable to false, and explain briefly in documentNote (without naming diseases, diagnosing, or explaining medicines) that it appears to be a prescription or non-lab document rather than a lab test report with values and reference ranges.",
         ].join(" "),
         responseSchema: {
@@ -327,6 +406,32 @@ async function startServer() {
               type: Type.STRING,
               description:
                 "Short plain-language note if no lab tests were found (e.g. blurry image or doctor's prescription instead of lab report). Empty string if rows were found.",
+            },
+            printedDocumentDate: {
+              type: Type.STRING,
+              description:
+                "Printed report date in YYYY-MM-DD format ONLY if clearly visible, otherwise empty string.",
+            },
+            followUp: {
+              type: Type.OBJECT,
+              properties: {
+                hasFollowUp: { type: Type.BOOLEAN },
+                sourceInstruction: { type: Type.STRING },
+                printedDate: { type: Type.STRING },
+                printedDateRaw: { type: Type.STRING },
+                printedTime: { type: Type.STRING },
+                isUnclear: { type: Type.BOOLEAN },
+                unclearReason: { type: Type.STRING },
+              },
+              required: [
+                "hasFollowUp",
+                "sourceInstruction",
+                "printedDate",
+                "printedDateRaw",
+                "printedTime",
+                "isUnclear",
+                "unclearReason",
+              ],
             },
             rows: {
               type: Type.ARRAY,
@@ -351,13 +456,21 @@ async function startServer() {
               },
             },
           },
-          required: ["reportReadable", "documentNote", "rows"],
+          required: [
+            "reportReadable",
+            "documentNote",
+            "printedDocumentDate",
+            "followUp",
+            "rows",
+          ],
         },
       });
 
       const parsed = JSON.parse((response.text ?? "{}").trim()) as {
         reportReadable?: boolean;
         documentNote?: string;
+        printedDocumentDate?: string;
+        followUp?: RawFollowUpInput;
         rows?: ExtractedRow[];
       };
 
@@ -395,9 +508,13 @@ async function startServer() {
         };
       });
 
+      const cleanDocDate = (parsed.printedDocumentDate ?? "").trim();
+
       res.json({
         reportReadable: Boolean(parsed.reportReadable && rows.length > 0),
         documentNote: (parsed.documentNote ?? "").trim(),
+        printedDocumentDate: isValidIsoDate(cleanDocDate) ? cleanDocDate : "",
+        followUp: normalizeFollowUp(parsed.followUp),
         rows,
       });
     } catch (error) {
@@ -584,7 +701,7 @@ async function startServer() {
               },
             },
             {
-              text: "Read this printed prescription image and extract ONLY each visible medicine row: medicine name and strength, dose or dosage pattern, timing (including before/after food if stated), frequency and duration if stated, and any printed instructions. Keep dosage codes visible as written. Do not guess unclear handwriting or shorthand.",
+              text: "Read this printed prescription image and extract ONLY each visible medicine row: medicine name and strength, dose or dosage pattern, timing (including before/after food if stated), frequency and duration if stated, any printed instructions, plus any clearly printed prescription date and follow-up visit instruction if present. Keep dosage codes visible as written. Do not guess unclear handwriting or shorthand or invent follow-up dates.",
             },
           ],
         },
@@ -601,6 +718,8 @@ async function startServer() {
           "- Keep standard printed dosage codes like '1-0-1' visible verbatim.",
           "- If any field has unclear handwriting, smudged digits, or ambiguous shorthand (like 'PRN', 'SOS', 'HS', 'OD', 'BD' without plain words printed), put the exact visible snippet (or 'Unreadable') in that field, add the field key to uncertainFields, set needsReview to true, and explain briefly in reviewReason. Do NOT guess its meaning.",
           "- Ignore patient names, addresses, phone numbers, and diagnosis text.",
+          "- For printedDocumentDate: extract the prescription date ONLY if clearly printed as YYYY-MM-DD, else ''.",
+          "- For followUp: ONLY if a follow-up appointment, review date, or return instruction is visibly written on the prescription, set hasFollowUp true and copy the exact text into sourceInstruction. Put YYYY-MM-DD in printedDate ONLY if an unambiguous calendar date is explicitly printed (NEVER calculate dates from 'after 5 days'), put raw date text in printedDateRaw, and put 24h HH:MM in printedTime ONLY if explicitly printed (NEVER invent a time). Set isUnclear true with unclearReason if date, time, or text is missing, relative, or smudged. If no follow-up instruction appears, set hasFollowUp false and all strings ''.",
           "- If the image is a lab test report with reference ranges (and no medicines) or is unreadable, return rows: [], documentReadable: false, and explain briefly in documentNote (suggesting Lab Report mode if it looks like a lab report).",
         ].join(" "),
         responseSchema: {
@@ -608,6 +727,28 @@ async function startServer() {
           properties: {
             documentReadable: { type: Type.BOOLEAN },
             documentNote: { type: Type.STRING },
+            printedDocumentDate: { type: Type.STRING },
+            followUp: {
+              type: Type.OBJECT,
+              properties: {
+                hasFollowUp: { type: Type.BOOLEAN },
+                sourceInstruction: { type: Type.STRING },
+                printedDate: { type: Type.STRING },
+                printedDateRaw: { type: Type.STRING },
+                printedTime: { type: Type.STRING },
+                isUnclear: { type: Type.BOOLEAN },
+                unclearReason: { type: Type.STRING },
+              },
+              required: [
+                "hasFollowUp",
+                "sourceInstruction",
+                "printedDate",
+                "printedDateRaw",
+                "printedTime",
+                "isUnclear",
+                "unclearReason",
+              ],
+            },
             rows: {
               type: Type.ARRAY,
               items: {
@@ -638,13 +779,21 @@ async function startServer() {
               },
             },
           },
-          required: ["documentReadable", "documentNote", "rows"],
+          required: [
+            "documentReadable",
+            "documentNote",
+            "printedDocumentDate",
+            "followUp",
+            "rows",
+          ],
         },
       });
 
       const parsed = JSON.parse((response.text ?? "{}").trim()) as {
         documentReadable?: boolean;
         documentNote?: string;
+        printedDocumentDate?: string;
+        followUp?: RawFollowUpInput;
         rows?: Array<{
           medicineAndStrength?: string;
           doseOrPattern?: string;
@@ -730,15 +879,19 @@ async function startServer() {
           reviewReason:
             (row.reviewReason ?? "").trim() ||
             (flagged
-              ? "Some text or shorthand was unclear. Please verify against your printed prescription before creating reminders."
+              ? "Some text or shorthand was unclear. Please verify against your printed prescription before confirming this schedule."
               : ""),
           confirmed: !flagged,
         };
       });
 
+      const cleanRxDate = (parsed.printedDocumentDate ?? "").trim();
+
       res.json({
         documentReadable: Boolean(parsed.documentReadable && rows.length > 0),
         documentNote: (parsed.documentNote ?? "").trim(),
+        printedDocumentDate: isValidIsoDate(cleanRxDate) ? cleanRxDate : "",
+        followUp: normalizeFollowUp(parsed.followUp),
         rows,
       });
     } catch (error) {
