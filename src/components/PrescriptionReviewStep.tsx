@@ -21,6 +21,7 @@ interface PrescriptionReviewStepProps {
   imageDataUrl: string | null;
   rows: ExtractedPrescriptionRow[];
   documentNote: string | null;
+  isSampleMode?: boolean;
   isFallbackResult: boolean;
   isExplaining: boolean;
   errorMessage: string | null;
@@ -95,6 +96,7 @@ export function PrescriptionReviewStep({
   imageDataUrl,
   rows,
   documentNote,
+  isSampleMode = false,
   isFallbackResult,
   isExplaining,
   errorMessage,
@@ -141,7 +143,23 @@ export function PrescriptionReviewStep({
         </button>
       </div>
 
-      {isFallbackResult && (
+      {isSampleMode && (
+        <div
+          role="status"
+          className="mb-5 p-4 rounded-2xl bg-teal-50/90 border border-teal-200 text-slate-900 text-sm space-y-0.5"
+        >
+          <p className="font-semibold text-[#0B5E58]">
+            Synthetic demo data — not a real patient report
+          </p>
+          <p className="text-xs text-slate-700">
+            {isKn
+              ? "ಕೃತಕ ಮಾದರಿ ಚೀಟಿ — ಇದು ನಿಜವಾದ ರೋಗಿಯ ದಾಖಲೆಯಲ್ಲ. ಮುಂದುವರಿಯುವ ಮೊದಲು ನೀವು ವಿವರಗಳನ್ನು ಪರಿಶೀಲಿಸಬಹುದು."
+              : "Built-in fictional prescription rows are loaded so you can review or edit them before continuing."}
+          </p>
+        </div>
+      )}
+
+      {!isSampleMode && isFallbackResult && (
         <div
           role="status"
           className="mb-5 p-4 rounded-2xl bg-sky-50/90 border border-sky-200/90 text-slate-900 text-sm space-y-1"
@@ -151,7 +169,7 @@ export function PrescriptionReviewStep({
           </p>
           <p className="text-slate-700">
             The AI service is temporarily busy or over quota, so this screen is
-            showing preloaded fictional sample prescription data.
+            showing a fallback result.
           </p>
         </div>
       )}

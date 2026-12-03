@@ -308,7 +308,23 @@ export function ExplainStep({
         </button>
       </div>
 
-      {isFallbackResult && (
+      {isSampleMode && (
+        <div
+          role="status"
+          className="mb-6 p-4 rounded-2xl bg-teal-50/90 border border-teal-200 text-slate-900 text-sm space-y-0.5"
+        >
+          <p className="font-semibold text-[#0B5E58]">
+            Synthetic demo data — not a real patient report
+          </p>
+          <p className="text-xs text-slate-700">
+            {isKn
+              ? "ಕೃತಕ ಮಾದರಿ ವರದಿ — ಇದು ನಿಜವಾದ ರೋಗಿಯ ವರದಿಯಲ್ಲ. ಮುದ್ರಿತ ಮಿತಿಗಳ ಆಧಾರದ ಮೇಲೆ ಸರಳ ವಿವರಣೆಯನ್ನು ತೋರಿಸಲಾಗಿದೆ."
+              : "Built-in synthetic report values and printed-range explanation are shown for demonstration."}
+          </p>
+        </div>
+      )}
+
+      {!isSampleMode && isFallbackResult && (
         <div
           role="status"
           className="mb-6 p-4 rounded-2xl bg-sky-50/90 border border-sky-200/90 text-slate-900 text-sm space-y-1"
@@ -318,8 +334,8 @@ export function ExplainStep({
           </p>
           <p className="text-slate-700">
             {isKn
-              ? "AI ಸೇವೆ ತಾತ್ಕಾಲಿಕವಾಗಿ ಲಭ್ಯವಿಲ್ಲದ ಕಾರಣ ಪೂರ್ವ-ಲೋಡ್ ಮಾಡಿದ ಮಾದರಿ ವರದಿಯ ವಿವರಣೆಯನ್ನು ತೋರಿಸಲಾಗುತ್ತಿದೆ."
-              : "The AI service is temporarily busy or over quota, so this preloaded synthetic fallback explanation is shown."}
+              ? "AI ಸೇವೆ ತಾತ್ಕಾಲಿಕವಾಗಿ ಲಭ್ಯವಿಲ್ಲದ ಕಾರಣ ನಿಮ್ಮ ಪರಿಶೀಲಿಸಿದ ಮೌಲ್ಯಗಳ ಆಧಾರದ ಮೇಲೆ ತಾತ್ಕಾಲಿಕ ವಿವರಣೆಯನ್ನು ತೋರಿಸಲಾಗುತ್ತಿದೆ."
+              : "The AI service is temporarily busy or over quota, so this fallback explanation based on your verified values is shown."}
           </p>
         </div>
       )}
@@ -482,7 +498,7 @@ export function ExplainStep({
             <div className="text-xs text-slate-500 pt-1 border-t border-slate-100 space-y-1">
               <p>
                 {isSampleMode
-                  ? "Synthetic sample data · Sent to Gemini API for explanation/audio unless shown as a fallback. Stored on this device only if you choose Save."
+                  ? "Synthetic demo data — not a real patient report. Built-in sample values and explanation are used locally; audio playback uses Gemini TTS (or browser voice). Stored on this device only if you choose Save."
                   : "Uploaded image and text are sent to the Google Gemini API to read and explain. Nothing is saved on this device unless you choose Save."}
               </p>
               <button

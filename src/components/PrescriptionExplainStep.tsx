@@ -265,7 +265,23 @@ export function PrescriptionExplainStep({
         </button>
       </div>
 
-      {isFallbackResult && (
+      {isSampleMode && (
+        <div
+          role="status"
+          className="mb-6 p-4 rounded-2xl bg-teal-50/90 border border-teal-200 text-slate-900 text-sm space-y-0.5"
+        >
+          <p className="font-semibold text-[#0B5E58]">
+            Synthetic demo data — not a real patient report
+          </p>
+          <p className="text-xs text-slate-700">
+            {isKn
+              ? "ಕೃತಕ ಮಾದರಿ ಚೀಟಿ — ಇದು ನಿಜವಾದ ರೋಗಿಯ ದಾಖಲೆಯಲ್ಲ. ದೃಢಪಡಿಸಿದ ಮುದ್ರಿತ ಸೂಚನೆಗಳ ಆಧಾರದ ಮೇಲೆ ವಿವರಣೆಯನ್ನು ತೋರಿಸಲಾಗಿದೆ."
+              : "Built-in fictional prescription instructions and explanation are shown for demonstration."}
+          </p>
+        </div>
+      )}
+
+      {!isSampleMode && isFallbackResult && (
         <div
           role="status"
           className="mb-6 p-4 rounded-2xl bg-sky-50/90 border border-sky-200/90 text-slate-900 text-sm space-y-1"
@@ -275,8 +291,8 @@ export function PrescriptionExplainStep({
           </p>
           <p className="text-slate-700">
             {isKn
-              ? "AI ಸೇವೆ ತಾತ್ಕಾಲಿಕವಾಗಿ ಲಭ್ಯವಿಲ್ಲದ ಕಾರಣ ಪೂರ್ವ-ಲೋಡ್ ಮಾಡಿದ ಕಾಲ್ಪನಿಕ ಚೀಟಿಯ ವಿವರಣೆಯನ್ನು ತೋರಿಸಲಾಗುತ್ತಿದೆ."
-              : "The AI service is temporarily busy or over quota, so this preloaded fictional fallback explanation is shown."}
+              ? "AI ಸೇವೆ ತಾತ್ಕಾಲಿಕವಾಗಿ ಲಭ್ಯವಿಲ್ಲದ ಕಾರಣ ನಿಮ್ಮ ದೃಢಪಡಿಸಿದ ಸೂಚನೆಗಳ ಆಧಾರದ ಮೇಲೆ ತಾತ್ಕಾಲಿಕ ವಿವರಣೆಯನ್ನು ತೋರಿಸಲಾಗುತ್ತಿದೆ."
+              : "The AI service is temporarily busy or over quota, so this fallback explanation based on your confirmed instructions is shown."}
           </p>
         </div>
       )}
@@ -525,7 +541,7 @@ export function PrescriptionExplainStep({
             <div className="text-xs text-slate-500 pt-1 border-t border-slate-100 space-y-1">
               <p>
                 {isSampleMode
-                  ? "Fictional sample prescription · Sent to Gemini API for explanation/audio unless shown as a fallback. Stored on this device only if you choose Save."
+                  ? "Synthetic demo data — not a real patient report. Built-in sample instructions and explanation are used locally; audio playback uses Gemini TTS (or browser voice). Stored on this device only if you choose Save."
                   : "Uploaded image and text are sent to the Google Gemini API to read and explain. Nothing is saved on this device unless you choose Save."}
               </p>
               <button

@@ -326,17 +326,40 @@ export default function App() {
     );
   };
 
-  const handleSelectSample = async (preset: SamplePreset) => {
+  const handleSelectSample = (preset: SamplePreset) => {
     try {
+      setAppView("flow");
+      setErrorMessage(null);
+      setIsExtracting(false);
+      setIsExplaining(false);
+      setIsFallbackExtract(false);
+      setIsFallbackExplain(false);
+      setSamplePreset(preset);
+      setLastUploadPayload(null);
+      setDocumentNote(null);
+      setExplanation(null);
+      setPrescriptionExplanation(null);
+      setSavedHistoryIdForSession(null);
+      setReopenedHistoryItem(null);
+      setReopenedImageUrl(null);
+      setPrintedDocumentDate("2026-12-03");
+
       if (documentType === "prescription") {
         const rxPreset: PrescriptionSamplePreset =
           preset === "standard" ? "standard" : "unclear";
         const sampleUrl = generateSamplePrescriptionImage(rxPreset);
-        await runExtraction(sampleUrl, "image/png", preset, "prescription");
+        setImageDataUrl(sampleUrl);
+        setPrescriptionRows(getSamplePrescriptionRows(rxPreset));
+        setFollowUp(getSamplePrescriptionFollowUp(rxPreset));
       } else {
         const sampleUrl = generateSampleReportImage(preset);
-        await runExtraction(sampleUrl, "image/png", preset, "lab_report");
+        setImageDataUrl(sampleUrl);
+        setExtractedRows(getSampleExtractedRows(preset));
+        setFollowUp(getSampleFollowUp(preset));
       }
+
+      setStep("review");
+      window.scrollTo({ top: 0, behavior: "smooth" });
     } catch (err) {
       setErrorMessage(
         err instanceof Error ? err.message : "Could not load sample document."
@@ -462,8 +485,22 @@ export default function App() {
   const handleContinueToExplain = async () => {
     setErrorMessage(null);
     setIsFallbackExplain(false);
-    setIsExplaining(true);
     setSavedHistoryIdForSession(null);
+
+    if (samplePreset !== null) {
+      if (documentType === "prescription") {
+        setPrescriptionExplanation(
+          buildSamplePrescriptionExplanation(prescriptionRows)
+        );
+      } else {
+        setExplanation(buildSampleExplanation(extractedRows));
+      }
+      setStep("explain");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
+    setIsExplaining(true);
 
     try {
       if (documentType === "prescription") {
@@ -487,7 +524,7 @@ export default function App() {
         window.scrollTo({ top: 0, behavior: "smooth" });
       }
     } catch (err) {
-      if (samplePreset && isServiceBusyOrQuotaError(err)) {
+      if (isServiceBusyOrQuotaError(err)) {
         if (documentType === "prescription") {
           setPrescriptionExplanation(
             buildSamplePrescriptionExplanation(prescriptionRows)
@@ -805,6 +842,7 @@ export default function App() {
               imageDataUrl={imageDataUrl}
               rows={extractedRows}
               documentNote={documentNote}
+              isSampleMode={samplePreset !== null}
               isFallbackResult={isFallbackExtract}
               isExplaining={isExplaining}
               errorMessage={errorMessage}
@@ -828,6 +866,7 @@ export default function App() {
               imageDataUrl={imageDataUrl}
               rows={prescriptionRows}
               documentNote={documentNote}
+              isSampleMode={samplePreset !== null}
               isFallbackResult={isFallbackExtract}
               isExplaining={isExplaining}
               errorMessage={errorMessage}
